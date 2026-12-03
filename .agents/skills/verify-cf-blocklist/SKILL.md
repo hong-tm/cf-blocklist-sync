@@ -20,7 +20,7 @@ S=.agents/skills/verify-cf-blocklist/scripts
 npm ci            # fresh worktree only (needs node_modules)
 ```
 
-Config comes from an env file path. The default is the repo's own `.env` (project root). A fresh worktree has no `.env`. Pass the production checkout's file by path:
+Config comes from an env file path. The default is the `.env` at the root of the checkout you run from, not the production one. A fresh worktree has no `.env`, so pass the production checkout's file by absolute path (a relative path resolves against your current directory):
 
 ```bash
 $S/probe.sh /root/CF_blacklis/.env      # or: node verify_readonly.js --env-file /root/CF_blacklis/.env
@@ -28,7 +28,7 @@ $S/probe.sh /root/CF_blacklis/.env      # or: node verify_readonly.js --env-file
 
 The probe reads that file itself. The agent never opens, cats or prints it, and never copies it into the worktree. OS env vars override file values, as in a real run.
 
-Which CDNs get probed is decided by the file: a CDN is on only when its `*_BASE_URL` is set. Disabled CDNs print `disabled`.
+Which CDNs get probed is decided by the loaded config (the file plus any OS env override): a CDN is on only when its `*_BASE_URL` is set. Disabled CDNs print `disabled`. `doctor.sh` prints which ones are on.
 
 ## Doctor
 
@@ -50,10 +50,10 @@ It makes live requests: both feed URLs, the Cloudflare list pages, the cdnfly co
 
 ## Evidence
 
-The log goes to `${CF_VERIFY_EVIDENCE:-$HOME/.cache/cf-blocklist-verify}/<UTC-timestamp>-<short-sha>.log`. A proof has all three:
+The log goes to `${CF_VERIFY_EVIDENCE:-$HOME/.cache/cf-blocklist-verify}/<UTC-timestamp>-<short-sha>[-dirty].log` (`-dirty` when tracked files have uncommitted changes). A proof has all three:
 
 1. The `[VERIFY] plan (nothing written)` block with per-target counts: each feed, `feeds merged`, `cloudflare`, `cdnfly`, `goedge list <id>` lines (each with `would add N`).
-2. The `[VERIFY] network` block: requests grouped by `METHOD host xN`. Read it. Every line should be `GET`. The only expected `POST` is one to the GoEdge host (the login).
+2. The `[VERIFY] network` block: requests grouped by `METHOD host xN`. Read it. Every line should be `GET`, except exactly one `POST <goedge host> x1`: the login form POST to the panel's root URL (`GOEDGE_BASE_URL` + `/`), the only URL the guard allowlists. A POST to any other URL makes the probe FAIL. The guard does not count logins, so `x2` or more is a finding to report: a code path logged in again.
    The header line `N requests created by undici, M passed the guard` can show N > M: a feed or panel redirect adds undici requests without a second `fetch` call (seen live: the feeds redirect once each). Each of the M guarded requests must match its own wire record (same method and URL); one that does not means the wire log is blind to it, and the probe fails with `wire log missed a forwarded ...`.
 3. The final `[VERIFY] PASS every read worked; no write request left the process` line.
 
