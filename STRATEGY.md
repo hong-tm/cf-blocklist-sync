@@ -19,7 +19,7 @@ Unblocking an IP is a manual act outside the tool.
 
 ### Fail closed, fail loud
 
-Any write a target does not confirm counts as a failure: that target stops, independent targets still sync from the list read at the start, and the run exits non-zero with `[ERROR] sync incomplete`.
+A write that stays unconfirmed after the target's own bounded recovery (such as GoEdge's re-export and retry) counts as a failure: that target stops, independent targets still sync from the list read at the start, and the run exits non-zero with `[ERROR] sync incomplete`.
 Entries are parsed strictly at the boundary, and private or local ranges, or ranges overlapping them, never reach a WAF.
 A failed or incomplete run must also reach the owner without anyone opening a log (Direction 1).
 
