@@ -8,6 +8,7 @@
   },
   "scripts": {
     "sync": "node run_sync.js",
+    "verify": "node verify_readonly.js",
     "test": "node --test \"test_*.js\"",
     "typecheck": "tsc --noEmit"
   },

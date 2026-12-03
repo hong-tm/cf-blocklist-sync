@@ -1,0 +1,109 @@
+// Read-only network guard for the verification probe (verify_readonly.js).
+//
+// Two independent layers, so the probe can PROVE it wrote nothing:
+// 1. readOnlyFetch wraps fetch and refuses every non-GET/HEAD request before it
+//    leaves the process (throws, never forwards). Cloudflare can never be
+//    allowlisted. The only exception is an explicit exact-URL POST allowlist,
+//    used for the GoEdge login form (a session, not a list write).
+// 2. watchWire subscribes to undici's diagnostics channel, which sees every
+//    request Node's fetch actually puts on the wire, below any wrapper. The
+//    probe checks that log independently of layer 1.
+
+import dc from 'node:diagnostics_channel';
+
+const READ_METHODS = new Set(['GET', 'HEAD']);
+const CLOUDFLARE_HOST = 'api.cloudflare.com';
+
+export class ReadOnlyViolation extends Error {
+  /** @param {string} method @param {string} url */
+  constructor(method, url) {
+    super(`read-only probe blocked ${method} ${describeUrl(url)}`);
+    this.name = 'ReadOnlyViolation';
+  }
+}
+
+/**
+ * Host plus path, without the query string: feed URLs carry a secret there.
+ * @param {string} url
+ */
+export function describeUrl(url) {
+  try {
+    const u = new URL(url);
+    return `${u.host}${u.pathname}`;
+  } catch {
+    return '<unparseable url>';
+  }
+}
+
+/**
+ * @param {string | URL | Request} input
+ * @param {RequestInit} [init]
+ * @returns {{method: string, url: string}}
+ */
+function requestOf(input, init) {
+  const isRequest = typeof Request !== 'undefined' && input instanceof Request;
+  const url = isRequest ? input.url : String(input);
+  const method = (init?.method ?? (isRequest ? input.method : 'GET')).toUpperCase();
+  return { method, url: new URL(url).href };
+}
+
+/**
+ * @typedef {{method: string, url: string}} RequestRecord
+ * @typedef {{fetch: typeof fetch, forwarded: RequestRecord[], blocked: RequestRecord[]}} GuardedFetch
+ */
+
+/**
+ * Wrap fetch so that only reads (plus allowlisted exact-URL POSTs) go out.
+ * @param {{allowPost?: string[]}} [options]
+ * @param {typeof fetch} [fetchImpl]
+ * @returns {GuardedFetch}
+ */
+export function readOnlyFetch({ allowPost = [] } = {}, fetchImpl = fetch) {
+  const allowed = new Set(allowPost.map((u) => new URL(u).href));
+  for (const u of allowed) {
+    if (new URL(u).host === CLOUDFLARE_HOST) throw new Error('Cloudflare URLs cannot be allowlisted for writes');
+  }
+  /** @type {RequestRecord[]} */
+  const forwarded = [];
+  /** @type {RequestRecord[]} */
+  const blocked = [];
+  /** @type {typeof fetch} */
+  const guarded = async (input, init) => {
+    const { method, url } = requestOf(input, init);
+    const ok = READ_METHODS.has(method) || (method === 'POST' && allowed.has(url));
+    if (!ok) {
+      blocked.push({ method, url });
+      throw new ReadOnlyViolation(method, url);
+    }
+    forwarded.push({ method, url });
+    return fetchImpl(input, init);
+  };
+  return { fetch: guarded, forwarded, blocked };
+}
+
+/**
+ * Record every request Node's fetch (undici) creates on the wire.
+ * @returns {{requests: RequestRecord[], stop: () => void}}
+ */
+export function watchWire() {
+  /** @type {RequestRecord[]} */
+  const requests = [];
+  /** @param {any} message */
+  const onCreate = (message) => {
+    const { request } = message;
+    requests.push({ method: String(request.method).toUpperCase(), url: `${request.origin}${request.path}` });
+  };
+  dc.subscribe('undici:request:create', onCreate);
+  return { requests, stop: () => dc.unsubscribe('undici:request:create', onCreate) };
+}
+
+/**
+ * Wire requests that are neither reads nor allowlisted POSTs. Must be empty.
+ * @param {RequestRecord[]} wire
+ * @param {string[]} [allowPost]
+ * @returns {RequestRecord[]}
+ */
+export function wireWrites(wire, allowPost = []) {
+  const allowed = new Set(allowPost.map((u) => new URL(u).href));
+  return wire.filter((r) => !READ_METHODS.has(r.method) && !(r.method === 'POST' && allowed.has(new URL(r.url).href)));
+}

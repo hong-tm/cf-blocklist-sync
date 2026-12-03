@@ -21,6 +21,7 @@ IPv6 feed ─┘                                                          │
 - 通过 pm2 定时任务（`cron_restart`）每天 12:00 Asia/Kuala_Lumpur 自动运行，日志写入 /var/log/cf_sync.log；单次运行失败时进程内每 5 分钟重试，最多 3 次尝试，全部失败后等下一次定时触发。
 - 代码位于 `src/`：`main.js` 编排，`config/feed/cloudflare` 与两个 CDN 客户端各司其职，`ip.js`/`http.js`/`diff.js` 为共享工具。
 - `npm test` 运行全部测试（网络调用均已 mock，不触碰线上端点）。
+- 只读验证：`npm run verify`（或 `node verify_readonly.js --env-file <路径>`）对线上订阅源、Cloudflare List、cdnfly 与 GoEdge 只做读取，打印「本次将新增多少条」，绝不写入；写保护由代码强制，并由独立的网络层日志复核。
 
 ## What it does
 
@@ -95,6 +96,16 @@ npm run sync
 ```
 
 Exit code `0` means success (including the "nothing to add" case); exit code `1` means at least one failure — including a feed that failed or returned no valid entries (the entries from the other feed are still synced). The sync is add-only: re-running it is safe and idempotent — a second consecutive run adds 0 entries.
+
+## Read-only verification
+
+```bash
+npm run verify
+# or, with an explicit env file
+node verify_readonly.js --env-file <path>
+```
+
+This is a dry run of one sync against the real services. It fetches both feeds, reads the Cloudflare list, the cdnfly WAF config and the GoEdge exports, computes the same add-only diffs, and prints what a real sync would add. It never writes. Every `fetch` goes through a guard (`src/readonly.js`) that refuses non-GET requests, and an independent wire log must show no write request or the run fails. The one POST it allows is the GoEdge login, which creates a panel session and changes no list. The final `[VERIFY] PASS` line means every read worked and nothing was written; exit code `1` means a read failed or a write was attempted. Unlike `npm run sync`, it is safe to run at any time. Agent runbook: `.agents/skills/verify-cf-blocklist/SKILL.md`.
 
 ## Deploy
 

@@ -1,0 +1,152 @@
+// Read-only probe: the guard must refuse writes before they are sent, and the
+// probe must plan the same deltas a real run would without writing anything.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { readOnlyFetch, watchWire, wireWrites, ReadOnlyViolation } from './src/readonly.js';
+import { probe } from './src/probe.js';
+import { addItemsToCf } from './src/cloudflare.js';
+import { putCdnflyWafConfig } from './src/cdn_cdnfly.js';
+
+const CF_ITEMS = 'https://api.cloudflare.com/client/v4/accounts/a/rules/lists/l/items';
+const LOGIN = 'http://edge.example/';
+
+/** Stub fetch that answers every request and records what reached it. */
+function recordingFetch(respond = () => new Response('{}')) {
+  /** @type {Array<{method: string, url: string}>} */
+  const seen = [];
+  /** @type {typeof fetch} */
+  const impl = async (input, init) => {
+    const isRequest = input instanceof Request;
+    seen.push({ method: (init?.method ?? (isRequest ? input.method : 'GET')).toUpperCase(), url: isRequest ? input.url : String(input) });
+    return respond(isRequest ? input.url : String(input), init);
+  };
+  return { impl, seen };
+}
+
+test('guard forwards reads and refuses every write method before sending', async () => {
+  const inner = recordingFetch();
+  const guard = readOnlyFetch({}, inner.impl);
+  await guard.fetch(CF_ITEMS);
+  await guard.fetch(CF_ITEMS, { method: 'HEAD' });
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'post']) {
+    await assert.rejects(guard.fetch(CF_ITEMS, { method }), ReadOnlyViolation);
+  }
+  await assert.rejects(guard.fetch(new Request(CF_ITEMS, { method: 'POST', body: '[]' })), ReadOnlyViolation);
+  assert.deepEqual(inner.seen.map((r) => r.method), ['GET', 'HEAD']);
+  assert.equal(guard.blocked.length, 6);
+});
+
+test('guard allows a POST only to the exact allowlisted URL', async () => {
+  const inner = recordingFetch();
+  const guard = readOnlyFetch({ allowPost: [LOGIN] }, inner.impl);
+  await guard.fetch('http://edge.example', { method: 'POST' }); // same URL, normalized
+  await assert.rejects(guard.fetch('http://edge.example/servers/iplists/import', { method: 'POST' }), ReadOnlyViolation);
+  await assert.rejects(guard.fetch(LOGIN, { method: 'PUT' }), ReadOnlyViolation);
+  assert.deepEqual(inner.seen, [{ method: 'POST', url: 'http://edge.example' }]);
+});
+
+test('Cloudflare can never be allowlisted for writes', () => {
+  assert.throws(() => readOnlyFetch({ allowPost: [CF_ITEMS] }), /Cloudflare/);
+});
+
+test('the real write clients fail closed under the guard and send nothing', async () => {
+  const inner = recordingFetch(() => new Response(JSON.stringify({ success: true, code: 0, result: { operation_id: 'op' } })));
+  const guard = readOnlyFetch({}, inner.impl);
+  const cfg = { cfAuthToken: 't', cfAccountId: 'a', cfListId: 'l', feedUrls: [], cdnfly: null, goedge: null };
+  assert.equal(await addItemsToCf(cfg, ['1.2.3.4'], guard.fetch), false);
+  const cdnfly = { baseUrl: 'http://cdn.example', apiKey: 'k', apiSecret: 's', wafConfigId: 'w' };
+  assert.equal(await putCdnflyWafConfig(cdnfly, { custom_black: '' }, guard.fetch), false);
+  assert.equal(inner.seen.length, 0);
+  assert.deepEqual(guard.blocked.map((r) => r.method), ['POST', 'PUT']);
+});
+
+test('wire log sees real requests below the guard; a refused write never reaches the server', async () => {
+  /** @type {string[]} */
+  const received = [];
+  const server = createServer((req, res) => { received.push(req.method ?? ''); res.end('ok'); });
+  await new Promise((resolve) => { server.listen(0, '127.0.0.1', () => resolve(undefined)); });
+  const { port } = /** @type {import('node:net').AddressInfo} */ (server.address());
+  const base = `http://127.0.0.1:${port}/`;
+  const wire = watchWire();
+  try {
+    const guard = readOnlyFetch({}, fetch);
+    assert.equal(await (await guard.fetch(base)).text(), 'ok');
+    await assert.rejects(guard.fetch(base, { method: 'POST', body: 'x' }), ReadOnlyViolation);
+    // An unguarded write is what the wire check exists to catch.
+    await (await fetch(base, { method: 'DELETE' })).text();
+  } finally {
+    wire.stop();
+    server.close();
+  }
+  const mine = wire.requests.filter((r) => r.url.startsWith(`http://127.0.0.1:${port}`));
+  assert.deepEqual(mine.map((r) => r.method), ['GET', 'DELETE']);
+  assert.deepEqual(received, ['GET', 'DELETE']);
+  assert.deepEqual(wireWrites(mine).map((r) => r.method), ['DELETE']);
+  assert.deepEqual(wireWrites([{ method: 'POST', url: LOGIN }], [LOGIN]), []);
+});
+
+/** Live-shaped stubs for every service a sync touches. */
+function services() {
+  return recordingFetch((url) => {
+    const u = new URL(url);
+    if (u.host === 'feed.example') {
+      return new Response(u.searchParams.get('type') === 'v4' ? '1.1.1.1\n2.2.2.2\n10.0.0.1\n3.3.3.3\n' : '2001:db8::1\n');
+    }
+    if (u.host === 'api.cloudflare.com') {
+      return Response.json({ success: true, result: [{ ip: '1.1.1.1' }], result_info: { cursors: {} } });
+    }
+    if (u.host === 'cdn.example') {
+      return Response.json({ code: 0, data: { value: JSON.stringify({ custom_black: '1.1.1.1\n2.2.2.2' }) } });
+    }
+    if (u.pathname === '/csrf/token') return Response.json({ code: 200, data: { token: 'c' } });
+    if (u.pathname === '/servers/iplists/exportData') {
+      return new Response(u.searchParams.get('listId') === '4' ? '3.3.3.3,0\n' : '');
+    }
+    if (u.pathname === '/') {
+      return new Response('{"code":200}', { headers: { 'set-cookie': 'sid=x; Path=/' } });
+    }
+    return new Response('not found', { status: 404 });
+  });
+}
+
+const CFG = {
+  cfAuthToken: 't',
+  cfAccountId: 'a',
+  cfListId: 'l',
+  feedUrls: ['https://feed.example/?type=v4', 'https://feed.example/?type=v6'],
+  cdnfly: { baseUrl: 'http://cdn.example', apiKey: 'k', apiSecret: 's', wafConfigId: 'w' },
+  goedge: { baseUrl: 'http://edge.example', username: 'u', password: 'p', v4ListId: '4', v6ListId: '6' },
+};
+
+test('probe plans every target delta and sends only reads plus the login', async () => {
+  const svc = services();
+  // The login page shell and the login POST share the "/" path.
+  const impl = /** @type {typeof fetch} */ (async (input, init) => {
+    if (String(input) === LOGIN && !init?.method) {
+      await svc.impl(input, init);
+      return new Response('<script>window.X_VIEW_DATA = {"token":"p"};</script>');
+    }
+    return svc.impl(input, init);
+  });
+  const guard = readOnlyFetch({ allowPost: [LOGIN] }, impl);
+  const report = await probe(CFG, guard.fetch, Date.UTC(2026, 0, 1));
+  assert.equal(report.ok, true);
+  assert.equal(report.feedEntries, 4);
+  assert.equal(report.privateDropped, 1);
+  // Cloudflare has 1.1.1.1: a real run adds 2.2.2.2, 3.3.3.3 and 2001:db8::1.
+  assert.deepEqual(report.cloudflare, { total: 1, toAdd: 3, capacity: 10_000 });
+  assert.deepEqual(report.cdnfly, { existing: 2, toAdd: 2 });
+  assert.deepEqual(report.goedge, [{ listId: '4', existing: 1, toAdd: 2 }, { listId: '6', existing: 0, toAdd: 1 }]);
+  assert.equal(guard.blocked.length, 0);
+  assert.deepEqual(svc.seen.filter((r) => r.method !== 'GET'), [{ method: 'POST', url: LOGIN }]);
+});
+
+test('probe reports a failed read instead of passing', async () => {
+  const guard = readOnlyFetch({}, async () => new Response('down', { status: 503 }));
+  const report = await probe({ ...CFG, cdnfly: null, goedge: null }, guard.fetch);
+  assert.equal(report.ok, false);
+  assert.equal(report.cloudflare, null);
+  assert.equal(report.cdnfly, 'disabled');
+});

@@ -15,6 +15,28 @@ import { syncGoedge } from './cdn_goedge.js';
 /** @typedef {import('./config.js').Config} Config */
 
 /**
+ * Remove private/local entries from a merged feed set in place.
+ * @param {Set<string>} merged
+ * @returns {number} how many were dropped
+ */
+export function dropPrivateEntries(merged) {
+  const localEntries = [...merged].filter(isPrivateOrLocal);
+  for (const e of localEntries) merged.delete(e);
+  return localEntries.length;
+}
+
+/**
+ * The part of the Cloudflare reference set that may go to the CDN mirrors.
+ * The Cloudflare side keeps unparseable or out-of-range items raw so the diff
+ * leaves them alone. They must not spread to the WAFs.
+ * @param {Set<string>} refSet
+ * @returns {Set<string>}
+ */
+export function mirrorSetOf(refSet) {
+  return new Set([...refSet].filter((e) => parseEntry(e) !== null && !isPrivateOrLocal(e)));
+}
+
+/**
  * Cloudflare step: read the list, add the feed delta (add-only).
  * @param {Config} cfg
  * @param {Set<string>} feedSet - merged feed entries
@@ -56,9 +78,7 @@ export async function syncCloudflare(cfg, feedSet, fetchImpl = fetch) {
  * @returns {Promise<boolean>}
  */
 export async function syncCdnMirrors(cfg, refSet, fetchImpl = fetch) {
-  // The Cloudflare side keeps unparseable or out-of-range items raw so the diff
-  // leaves them alone. They must not spread to the WAFs.
-  const mirrorSet = new Set([...refSet].filter((e) => parseEntry(e) !== null && !isPrivateOrLocal(e)));
+  const mirrorSet = mirrorSetOf(refSet);
   const skipped = refSet.size - mirrorSet.size;
   if (skipped > 0) console.warn(`[WARN] ${skipped} Cloudflare items are not valid blocklist entries; not mirrored to the CDNs`);
   if (!cfg.cdnfly) console.log('[INFO] cdnfly sync disabled (no CDNFLY_BASE_URL)');
@@ -81,10 +101,9 @@ export async function syncCdnMirrors(cfg, refSet, fetchImpl = fetch) {
 export async function main(cfg = loadConfig(), fetchImpl = fetch) {
   const results = await Promise.all(cfg.feedUrls.map((url) => fetchFeed(url, fetchImpl)));
   const merged = mergeFeeds(...results);
-  const localEntries = [...merged].filter(isPrivateOrLocal);
-  if (localEntries.length > 0) {
-    for (const e of localEntries) merged.delete(e);
-    console.warn(`[WARN] dropped ${localEntries.length} private/local feed entries (never blocklist material)`);
+  const dropped = dropPrivateEntries(merged);
+  if (dropped > 0) {
+    console.warn(`[WARN] dropped ${dropped} private/local feed entries (never blocklist material)`);
   }
   if (merged.size === 0) {
     console.error('[ABORT] no valid entries fetched; all lists left untouched');
