@@ -10,6 +10,7 @@ Syncs IPv4/IPv6 blocklist feeds into a Cloudflare List, then mirrors that refere
 ```
 /root/CF_blacklis
 ├── run_sync.js            # only entry point: shebang, calls main(), maps return to exit code
+├── verify_readonly.js     # read-only live probe CLI: guarded fetch + wire log, prints the plan, exit 0/1
 ├── src/
 │   ├── main.js            # main(): orchestrates feeds → Cloudflare → CDNs; returns 0/1
 │   ├── config.js          # loadConfig + ENV_FILE (resolves to ../.env, i.e. the project root)
@@ -19,13 +20,16 @@ Syncs IPv4/IPv6 blocklist feeds into a Cloudflare List, then mirrors that refere
 │   ├── diff.js            # computeToAdd: shared add-only diff (main + both CDN clients)
 │   ├── cloudflare.js      # Cloudflare Lists client: cursor read, batched POST, MAX_ITEMS
 │   ├── cdn_cdnfly.js      # cdnfly WAF openresty config client (read value, append, full PUT)
-│   └── cdn_goedge.js      # GoEdge EdgeAdmin client: CSRF/login, export, multipart import
+│   ├── cdn_goedge.js      # GoEdge EdgeAdmin client: CSRF/login, export, multipart import
+│   ├── probe.js           # read-only dry run of one sync: every read, same diffs, no write call
+│   └── readonly.js        # read-only fetch guard + undici wire log used by the probe
 ├── test_sync_blocklist.js # node:test; injected fetchImpl stubs
 ├── test_cdn_cdnfly.js     # node:test; injected fetchImpl stubs
 ├── test_cdn_goedge.js     # node:test; injected fetchImpl + clock (nowMs) stubs
+├── test_readonly.js       # node:test; guard refuses writes, wire log catches a bypass
 ├── ecosystem.config.cjs   # pm2 app def — the production scheduler (one-shot, cron_restart, bounded retry)
 ├── tsconfig.json          # strict checkJs config driving `npm run typecheck`
-├── package.json           # scripts (sync/test/typecheck) + ipaddr.js dep
+├── package.json           # scripts (sync/verify/test/typecheck) + ipaddr.js dep
 ├── .env.example           # tracked config template; real .env is gitignored
 └── README.md              # end-user docs (bilingual)
 ```
@@ -48,6 +52,12 @@ Syncs IPv4/IPv6 blocklist feeds into a Cloudflare List, then mirrors that refere
 | `main` | async fn | src/main.js | Full run; returns 0/1 |
 | `syncCloudflare` | async fn | src/main.js | CF read + add-only delta; null when the list read fails |
 | `syncCdnMirrors` | async fn | src/main.js | Push the reference set to the enabled CDN mirrors |
+| `dropPrivateEntries` | fn | src/main.js | Remove private/local entries from the merged feed set in place; returns the count |
+| `mirrorSetOf` | fn | src/main.js | Part of the reference set that may go to the CDN mirrors (valid, non-private) |
+| `probe` | async fn | src/probe.js | Read-only dry run: feeds, CF list, cdnfly, GoEdge exports; returns the plan report |
+| `readOnlyFetch` | fn | src/readonly.js | Wrap fetch: refuse non-GET/HEAD (exact-URL POST allowlist, never Cloudflare) |
+| `watchWire` | fn | src/readonly.js | Record every request undici puts on the wire (diagnostics channel) |
+| `wireWrites` | fn | src/readonly.js | Wire requests that are neither reads nor allowlisted POSTs; must be empty |
 | `loadConfig` | fn | src/config.js | Parse `.env`, OS env overrides; throws on missing required keys |
 | `ENV_FILE` | const | src/config.js | Default `.env` path — project root, i.e. `../.env` from `src/` |
 | `parseEntry` | fn | src/ip.js | One feed line → canonical IP/CIDR or null |
@@ -95,6 +105,7 @@ npm install                 # deps (ipaddr.js)
 npm run sync                # or: node run_sync.js — one-shot sync; writes the production Cloudflare blocklist, so run it only during a deliberate, intended sync
 npm test                    # node --test "test_*.js"
 npm run typecheck           # tsc --noEmit (strict checkJs over *.js/*.cjs)
+npm run verify              # read-only live probe; safe any time
 pm2 start ecosystem.config.cjs && pm2 save   # enable the daily run (systemd timer variant: keep it disabled)
 ```
 Exit-code contract: `0` = success (including "nothing to add"); `1` = at least one failure.
