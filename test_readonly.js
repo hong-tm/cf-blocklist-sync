@@ -105,6 +105,16 @@ test('a redirect hop cannot stand in for a forwarded request the wire log missed
   assert.deepEqual(unobserved(forwarded, [...wire, { method: 'POST', url: 'http://edge.example' }]), []);
 });
 
+test('a URL fragment never reaches the wire, so it does not break matching', async () => {
+  const guard = readOnlyFetch({ allowPost: [`${LOGIN}#login`] }, recordingFetch().impl);
+  await guard.fetch('https://feed.example/a?type=v4#ipv4');
+  await guard.fetch(LOGIN, { method: 'POST' });
+  // undici records origin + path (with query), never the fragment.
+  const wire = [{ method: 'GET', url: 'https://feed.example/a?type=v4' }, { method: 'POST', url: LOGIN }];
+  assert.deepEqual(unobserved(guard.forwarded, wire), []);
+  assert.deepEqual(wireWrites(wire, [`${LOGIN}#login`]), []);
+});
+
 /** Live-shaped stubs for every service a sync touches. */
 function services() {
   return recordingFetch((url) => {

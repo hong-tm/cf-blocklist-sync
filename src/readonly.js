@@ -13,6 +13,17 @@ import dc from 'node:diagnostics_channel';
 
 const READ_METHODS = new Set(['GET', 'HEAD']);
 
+/**
+ * Canonical URL as it goes on the wire: the fragment is never sent, so it
+ * must not decide a match (allowlist or wire log).
+ * @param {string} url
+ */
+const wireHref = (url) => {
+  const u = new URL(url);
+  u.hash = '';
+  return u.href;
+};
+
 /** @param {string} url */
 const isCloudflare = (url) => new URL(url).hostname.replace(/\.$/, '').toLowerCase() === 'api.cloudflare.com';
 
@@ -46,7 +57,7 @@ function requestOf(input, init) {
   const isRequest = typeof Request !== 'undefined' && input instanceof Request;
   const url = isRequest ? input.url : String(input);
   const method = (init?.method ?? (isRequest ? input.method : 'GET')).toUpperCase();
-  return { method, url: new URL(url).href };
+  return { method, url: wireHref(url) };
 }
 
 /**
@@ -61,7 +72,7 @@ function requestOf(input, init) {
  * @returns {GuardedFetch}
  */
 export function readOnlyFetch({ allowPost = [] } = {}, fetchImpl = fetch) {
-  const allowed = new Set(allowPost.map((u) => new URL(u).href));
+  const allowed = new Set(allowPost.map(wireHref));
   for (const u of allowed) {
     if (isCloudflare(u)) throw new Error('Cloudflare URLs cannot be allowlisted for writes');
   }
@@ -107,8 +118,8 @@ export function watchWire() {
  * @returns {RequestRecord[]}
  */
 export function wireWrites(wire, allowPost = []) {
-  const allowed = new Set(allowPost.map((u) => new URL(u).href));
-  return wire.filter((r) => !READ_METHODS.has(r.method) && !(r.method === 'POST' && allowed.has(new URL(r.url).href)));
+  const allowed = new Set(allowPost.map(wireHref));
+  return wire.filter((r) => !READ_METHODS.has(r.method) && !(r.method === 'POST' && allowed.has(wireHref(r.url))));
 }
 
 /**
@@ -122,7 +133,7 @@ export function wireWrites(wire, allowPost = []) {
 export function unobserved(forwarded, wire) {
   /** @type {Map<string, number>} */
   const seen = new Map();
-  const key = (/** @type {RequestRecord} */ r) => `${r.method} ${new URL(r.url).href}`;
+  const key = (/** @type {RequestRecord} */ r) => `${r.method} ${wireHref(r.url)}`;
   for (const r of wire) seen.set(key(r), (seen.get(key(r)) ?? 0) + 1);
   return forwarded.filter((r) => {
     const n = seen.get(key(r)) ?? 0;
