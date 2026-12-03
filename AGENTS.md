@@ -1,5 +1,7 @@
 # PROJECT KNOWLEDGE BASE
 
+Before acting on a feature request or PR, read `STRATEGY.md`: its Vision section is the accept/resist test, and its Direction section orders self-picked work.
+
 **Generated:** 2026-09-24
 
 ## OVERVIEW
