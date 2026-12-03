@@ -110,3 +110,23 @@ export function wireWrites(wire, allowPost = []) {
   const allowed = new Set(allowPost.map((u) => new URL(u).href));
   return wire.filter((r) => !READ_METHODS.has(r.method) && !(r.method === 'POST' && allowed.has(new URL(r.url).href)));
 }
+
+/**
+ * Forwarded requests with no matching wire record (same method and URL),
+ * matched one-to-one. Extra wire records (redirect hops) are fine; an
+ * unmatched forwarded request means the wire log is blind to it. Must be empty.
+ * @param {RequestRecord[]} forwarded
+ * @param {RequestRecord[]} wire
+ * @returns {RequestRecord[]}
+ */
+export function unobserved(forwarded, wire) {
+  /** @type {Map<string, number>} */
+  const seen = new Map();
+  const key = (/** @type {RequestRecord} */ r) => `${r.method} ${new URL(r.url).href}`;
+  for (const r of wire) seen.set(key(r), (seen.get(key(r)) ?? 0) + 1);
+  return forwarded.filter((r) => {
+    const n = seen.get(key(r)) ?? 0;
+    if (n > 0) seen.set(key(r), n - 1);
+    return n === 0;
+  });
+}

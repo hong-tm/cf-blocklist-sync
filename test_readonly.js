@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { readOnlyFetch, watchWire, wireWrites, ReadOnlyViolation } from './src/readonly.js';
+import { readOnlyFetch, watchWire, wireWrites, unobserved, ReadOnlyViolation } from './src/readonly.js';
 import { probe } from './src/probe.js';
 import { addItemsToCf } from './src/cloudflare.js';
 import { putCdnflyWafConfig } from './src/cdn_cdnfly.js';
@@ -76,8 +76,8 @@ test('wire log sees real requests below the guard; a refused write never reaches
   const { port } = /** @type {import('node:net').AddressInfo} */ (server.address());
   const base = `http://127.0.0.1:${port}/`;
   const wire = watchWire();
+  const guard = readOnlyFetch({ allowPost: [`${base}login`] }, fetch);
   try {
-    const guard = readOnlyFetch({ allowPost: [`${base}login`] }, fetch);
     assert.equal(await (await guard.fetch(base)).text(), 'ok');
     await assert.rejects(guard.fetch(base, { method: 'POST', body: 'x' }), ReadOnlyViolation);
     // The allowlisted POST must not follow a 307 that would replay it elsewhere.
@@ -93,6 +93,16 @@ test('wire log sees real requests below the guard; a refused write never reaches
   assert.deepEqual(received, ['GET /', 'POST /login', 'DELETE /']);
   assert.deepEqual(wireWrites(mine, [`${base}login`]).map((r) => r.method), ['DELETE']);
   assert.deepEqual(wireWrites([{ method: 'POST', url: LOGIN }], [LOGIN]), []);
+  // Each guarded request (GET /, the redirected POST /login) has its own wire record.
+  assert.deepEqual(unobserved(guard.forwarded, mine), []);
+});
+
+test('a redirect hop cannot stand in for a forwarded request the wire log missed', () => {
+  const forwarded = [{ method: 'GET', url: 'https://feed.example/a' }, { method: 'POST', url: LOGIN }];
+  // Same count as forwarded, but the login is missing and a redirect hop fills the gap.
+  const wire = [{ method: 'GET', url: 'https://feed.example/a' }, { method: 'GET', url: 'https://feed.example/b' }];
+  assert.deepEqual(unobserved(forwarded, wire), [{ method: 'POST', url: LOGIN }]);
+  assert.deepEqual(unobserved(forwarded, [...wire, { method: 'POST', url: 'http://edge.example' }]), []);
 });
 
 /** Live-shaped stubs for every service a sync touches. */

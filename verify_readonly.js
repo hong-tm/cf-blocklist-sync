@@ -18,7 +18,7 @@
 import { parseArgs } from 'node:util';
 import { loadConfig, ENV_FILE } from './src/config.js';
 import { trimTrailingSlash } from './src/http.js';
-import { readOnlyFetch, watchWire, wireWrites, describeUrl } from './src/readonly.js';
+import { readOnlyFetch, watchWire, wireWrites, unobserved, describeUrl } from './src/readonly.js';
 import { probe } from './src/probe.js';
 
 // Print only e.stack, never the error object: an ERR_INVALID_URL carries its
@@ -66,9 +66,9 @@ const leaked = wireWrites(wire.requests, allowPost);
 const failures = [
   ...guard.blocked.map((r) => `guard refused ${r.method} ${describeUrl(r.url)} (a code path tried to write)`),
   ...leaked.map((r) => `write request reached the wire: ${r.method} ${describeUrl(r.url)}`),
-  // Redirects add undici requests, so fewer than the guard forwarded means the
-  // wire log is not seeing everything, and its "no writes" would be vacuous.
-  ...(wire.requests.length < guard.forwarded.length ? [`wire log saw ${wire.requests.length} requests, fewer than the ${guard.forwarded.length} forwarded`] : []),
+  // Every forwarded request must appear in the wire log, or its "no writes"
+  // would be vacuous. Redirect hops only add wire records.
+  ...unobserved(guard.forwarded, wire.requests).map((r) => `wire log missed a forwarded ${r.method} ${describeUrl(r.url)}`),
   ...(report.ok ? [] : ['at least one read failed (see [ERROR] lines above)']),
 ];
 for (const f of failures) console.error(`[VERIFY] FAIL ${f}`);
