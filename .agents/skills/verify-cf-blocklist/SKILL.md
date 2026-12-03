@@ -54,14 +54,14 @@ The log goes to `${CF_VERIFY_EVIDENCE:-$HOME/.cache/cf-blocklist-verify}/<UTC-ti
 
 1. The `[VERIFY] plan (nothing written)` block with per-target counts: each feed, `feeds merged`, `cloudflare`, `cdnfly`, `goedge list <id>` lines (each with `would add N`).
 2. The `[VERIFY] network` block: requests grouped by `METHOD host xN`. Read it. Every line should be `GET`. The only expected `POST` is one to the GoEdge host (the login).
-   The header line `N requests on the wire, M passed the guard` can show N > M: a feed or panel redirect adds wire requests without a second `fetch` call (seen live: the feeds redirect once each). N < M, or any write in the block, is a failure to investigate.
+   The header line `N requests created by undici, M passed the guard` can show N > M: a feed or panel redirect adds undici requests without a second `fetch` call (seen live: the feeds redirect once each). N < M means the wire log is blind, and the probe fails on it.
 3. The final `[VERIFY] PASS every read worked; no write request left the process` line.
 
-For a sync-logic change, run the probe on the base commit and on the branch against the same env file, and compare the plan counts. A change that should not alter what gets added must leave `would add N` identical (the live lists can move between runs; re-run the base if counts differ by a small amount). A change that should alter it must move exactly the lines it claims to.
+For a sync-logic change, run the probe on the base commit and on the branch (once the base has the probe; for an older base, copy `verify_readonly.js`, `src/probe.js`, `src/readonly.js` and `src/main.js`'s `dropPrivateEntries`/`mirrorSetOf` onto it in a scratch worktree, never into the production checkout) against the same env file, and compare the plan counts. A change that should not alter what gets added must leave `would add N` identical (the live lists can move between runs; re-run the base if counts differ by a small amount). A change that should alter it must move exactly the lines it claims to.
 
 How the no-write claim is enforced (two independent layers):
 
-- Guard (`src/readonly.js` `readOnlyFetch`): `globalThis.fetch` and the fetch passed to every client refuse any non-GET/HEAD request before it is sent. Cloudflare can never be allowlisted (the guard throws at setup). The single exception is an exact-URL POST to the GoEdge login URL (`<GOEDGE_BASE_URL>/`). That POST creates a panel session and writes no list.
+- Guard (`src/readonly.js` `readOnlyFetch`): `globalThis.fetch` and the fetch passed to every client refuse any non-GET/HEAD request before it is sent. Cloudflare can never be allowlisted (the guard throws at setup). The single exception is an exact-URL POST to the GoEdge login URL (`<GOEDGE_BASE_URL>/`), sent with `redirect: 'error'` so a 307/308 cannot replay it elsewhere. That POST creates a panel session and writes no list.
 - Wire log (`watchWire`, undici diagnostics channel): records every request Node actually puts on the wire, below any wrapper. `wireWrites` must find no write, otherwise the run fails with `write request reached the wire`.
 
 What the probe skips was verified by observation, not by trusting the name: the unit tests in `test_readonly.js` assert the guard refuses writes and that the wire log catches a request that bypasses the guard. Re-read that file when you change the probe.

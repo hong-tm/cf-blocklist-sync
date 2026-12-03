@@ -12,7 +12,9 @@
 import dc from 'node:diagnostics_channel';
 
 const READ_METHODS = new Set(['GET', 'HEAD']);
-const CLOUDFLARE_HOST = 'api.cloudflare.com';
+
+/** @param {string} url */
+const isCloudflare = (url) => new URL(url).hostname.replace(/\.$/, '').toLowerCase() === 'api.cloudflare.com';
 
 export class ReadOnlyViolation extends Error {
   /** @param {string} method @param {string} url */
@@ -61,7 +63,7 @@ function requestOf(input, init) {
 export function readOnlyFetch({ allowPost = [] } = {}, fetchImpl = fetch) {
   const allowed = new Set(allowPost.map((u) => new URL(u).href));
   for (const u of allowed) {
-    if (new URL(u).host === CLOUDFLARE_HOST) throw new Error('Cloudflare URLs cannot be allowlisted for writes');
+    if (isCloudflare(u)) throw new Error('Cloudflare URLs cannot be allowlisted for writes');
   }
   /** @type {RequestRecord[]} */
   const forwarded = [];
@@ -76,7 +78,8 @@ export function readOnlyFetch({ allowPost = [] } = {}, fetchImpl = fetch) {
       throw new ReadOnlyViolation(method, url);
     }
     forwarded.push({ method, url });
-    return fetchImpl(input, init);
+    // A 307/308 would resend an allowed POST (and its body) to another URL.
+    return fetchImpl(input, method === 'POST' ? { ...init, redirect: 'error' } : init);
   };
   return { fetch: guarded, forwarded, blocked };
 }

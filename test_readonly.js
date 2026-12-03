@@ -48,7 +48,9 @@ test('guard allows a POST only to the exact allowlisted URL', async () => {
 });
 
 test('Cloudflare can never be allowlisted for writes', () => {
-  assert.throws(() => readOnlyFetch({ allowPost: [CF_ITEMS] }), /Cloudflare/);
+  for (const url of [CF_ITEMS, 'https://api.cloudflare.com./x', 'https://API.cloudflare.com:8443/x']) {
+    assert.throws(() => readOnlyFetch({ allowPost: [url] }), /Cloudflare/, url);
+  }
 });
 
 test('the real write clients fail closed under the guard and send nothing', async () => {
@@ -65,15 +67,21 @@ test('the real write clients fail closed under the guard and send nothing', asyn
 test('wire log sees real requests below the guard; a refused write never reaches the server', async () => {
   /** @type {string[]} */
   const received = [];
-  const server = createServer((req, res) => { received.push(req.method ?? ''); res.end('ok'); });
+  const server = createServer((req, res) => {
+    received.push(`${req.method} ${req.url}`);
+    if (req.url === '/login') res.writeHead(307, { Location: '/elsewhere' });
+    res.end('ok');
+  });
   await new Promise((resolve) => { server.listen(0, '127.0.0.1', () => resolve(undefined)); });
   const { port } = /** @type {import('node:net').AddressInfo} */ (server.address());
   const base = `http://127.0.0.1:${port}/`;
   const wire = watchWire();
   try {
-    const guard = readOnlyFetch({}, fetch);
+    const guard = readOnlyFetch({ allowPost: [`${base}login`] }, fetch);
     assert.equal(await (await guard.fetch(base)).text(), 'ok');
     await assert.rejects(guard.fetch(base, { method: 'POST', body: 'x' }), ReadOnlyViolation);
+    // The allowlisted POST must not follow a 307 that would replay it elsewhere.
+    await assert.rejects(guard.fetch(`${base}login`, { method: 'POST', body: 'x' }));
     // An unguarded write is what the wire check exists to catch.
     await (await fetch(base, { method: 'DELETE' })).text();
   } finally {
@@ -81,9 +89,9 @@ test('wire log sees real requests below the guard; a refused write never reaches
     server.close();
   }
   const mine = wire.requests.filter((r) => r.url.startsWith(`http://127.0.0.1:${port}`));
-  assert.deepEqual(mine.map((r) => r.method), ['GET', 'DELETE']);
-  assert.deepEqual(received, ['GET', 'DELETE']);
-  assert.deepEqual(wireWrites(mine).map((r) => r.method), ['DELETE']);
+  assert.deepEqual(mine.map((r) => r.method), ['GET', 'POST', 'DELETE']);
+  assert.deepEqual(received, ['GET /', 'POST /login', 'DELETE /']);
+  assert.deepEqual(wireWrites(mine, [`${base}login`]).map((r) => r.method), ['DELETE']);
   assert.deepEqual(wireWrites([{ method: 'POST', url: LOGIN }], [LOGIN]), []);
 });
 
@@ -149,4 +157,13 @@ test('probe reports a failed read instead of passing', async () => {
   assert.equal(report.ok, false);
   assert.equal(report.cloudflare, null);
   assert.equal(report.cdnfly, 'disabled');
+});
+
+test('without a Cloudflare read the mirrors are read but get no plan (main() would abort)', async () => {
+  const svc = services();
+  const impl = /** @type {typeof fetch} */ (async (input, init) => (
+    new URL(String(input)).host === 'api.cloudflare.com' ? new Response('down', { status: 503 }) : svc.impl(input, init)));
+  const report = await probe({ ...CFG, goedge: null }, readOnlyFetch({}, impl).fetch);
+  assert.equal(report.ok, false);
+  assert.deepEqual(report.cdnfly, { existing: 2, toAdd: null });
 });

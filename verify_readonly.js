@@ -21,6 +21,13 @@ import { trimTrailingSlash } from './src/http.js';
 import { readOnlyFetch, watchWire, wireWrites, describeUrl } from './src/readonly.js';
 import { probe } from './src/probe.js';
 
+// Print only e.stack, never the error object: an ERR_INVALID_URL carries its
+// input (a feed URL with a secret query string) as a property.
+process.on('uncaughtException', (e) => {
+  console.error(`[FATAL] ${e.stack ?? e}`);
+  process.exit(1);
+});
+
 const { values } = parseArgs({ options: { 'env-file': { type: 'string' } } });
 const cfg = loadConfig(values['env-file'] ?? ENV_FILE);
 
@@ -32,8 +39,8 @@ globalThis.fetch = guard.fetch; // default `fetchImpl = fetch` params resolve to
 const report = await probe(cfg, guard.fetch);
 wire.stop();
 
-/** @param {number | undefined} toAdd */
-const would = (toAdd) => `would add ${toAdd}`;
+/** @param {number | null} toAdd */
+const would = (toAdd) => (toAdd === null ? 'no plan (a real run aborts before this step)' : `would add ${toAdd}`);
 console.log('\n[VERIFY] plan (nothing written)');
 for (const f of report.feeds) console.log(`  feed ${f.host}: ${f.ok ? `${f.entries} entries` : 'FAILED'}`);
 console.log(`  feeds merged: ${report.feedEntries} entries (${report.privateDropped} private/local dropped)`);
@@ -52,13 +59,16 @@ for (const r of wire.requests) {
   const key = `${r.method} ${new URL(r.url).host}`;
   byHost.set(key, (byHost.get(key) ?? 0) + 1);
 }
-console.log(`\n[VERIFY] network: ${wire.requests.length} requests on the wire, ${guard.forwarded.length} passed the guard`);
+console.log(`\n[VERIFY] network: ${wire.requests.length} requests created by undici, ${guard.forwarded.length} passed the guard`);
 for (const [key, n] of [...byHost].sort()) console.log(`  ${key} x${n}`);
 
 const leaked = wireWrites(wire.requests, allowPost);
 const failures = [
   ...guard.blocked.map((r) => `guard refused ${r.method} ${describeUrl(r.url)} (a code path tried to write)`),
   ...leaked.map((r) => `write request reached the wire: ${r.method} ${describeUrl(r.url)}`),
+  // Redirects add undici requests, so fewer than the guard forwarded means the
+  // wire log is not seeing everything, and its "no writes" would be vacuous.
+  ...(wire.requests.length < guard.forwarded.length ? [`wire log saw ${wire.requests.length} requests, fewer than the ${guard.forwarded.length} forwarded`] : []),
   ...(report.ok ? [] : ['at least one read failed (see [ERROR] lines above)']),
 ];
 for (const f of failures) console.error(`[VERIFY] FAIL ${f}`);

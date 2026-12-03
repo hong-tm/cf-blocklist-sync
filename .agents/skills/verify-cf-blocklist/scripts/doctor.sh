@@ -8,12 +8,14 @@ fail() { echo "doctor: FAIL $*" >&2; exit 1; }
 
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' || fail "node $(node --version) < 20"
 [ -d "$ROOT/node_modules/ipaddr.js" ] || fail "deps missing: run npm ci in $ROOT"
-[ -r "$ENV_FILE" ] || fail "cannot read env file $ENV_FILE (pass the production one by path)"
-keys=$(grep -oE '^[A-Z0-9_]+=.' "$ENV_FILE" | cut -d= -f1 | sort -u)
-for k in CF_AUTH_TOKEN CF_ACCOUNT_ID CF_LIST_ID URL_IPV4 URL_IPV6; do
-  grep -qx "$k" <<<"$keys" || fail "$ENV_FILE has no value for $k"
-done
-cdns=$(for c in CDNFLY GOEDGE; do grep -qx "${c}_BASE_URL" <<<"$keys" && echo -n "${c,,} "; done)
+# Same loader as the probe (OS env overrides, enabled-CDN key checks). Its
+# error names the file and missing keys only; values are never printed.
+cdns=$(cd "$ROOT" && node --input-type=module -e '
+  import { loadConfig } from "./src/config.js";
+  try {
+    const c = loadConfig(process.argv[1]);
+    console.log(["cdnfly", "goedge"].filter((k) => c[k]).join(" ") || "none");
+  } catch (e) { console.error(e.message); process.exit(1); }' "$ENV_FILE") || fail "config not loadable from $ENV_FILE"
 
 pm2_line=$(pm2 jlist 2>/dev/null | node -e '
   let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
@@ -29,5 +31,5 @@ prod_note="prod=$prod_head"
   && prod_note+=" (same tree as origin/main $main_head)" \
   || prod_note+=" (DIFFERS from origin/main $main_head: production runs other code)"
 
-echo "doctor: OK  build=$(git -C "$ROOT" rev-parse --short HEAD)  env=$ENV_FILE  cdns=${cdns:-none}"
+echo "doctor: OK  build=$(git -C "$ROOT" rev-parse --short HEAD)  env=$ENV_FILE  cdns=$cdns"
 echo "        pm2 cf-blocklist-sync: $pm2_status cron='$pm2_cron' cwd=$pm2_cwd $prod_note"

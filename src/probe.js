@@ -14,15 +14,17 @@ import { dropPrivateEntries, mirrorSetOf } from './main.js';
 
 /**
  * Per target: counts when the read worked, null when it failed, 'disabled'
- * when the CDN is not configured. toAdd is what a real run would write.
+ * when the CDN is not configured. toAdd is what a real run would write, or
+ * null when the real run would abort before that step (no feed entries, or
+ * no Cloudflare read): the reads still run, but there is no plan to show.
  * @typedef {{
  *   ok: boolean,
  *   feeds: Array<{host: string, ok: boolean, entries: number}>,
  *   feedEntries: number,
  *   privateDropped: number,
- *   cloudflare: {total: number, toAdd: number, capacity: number} | null,
- *   cdnfly: {existing: number, toAdd: number} | null | 'disabled',
- *   goedge: Array<{listId: string, existing: number, toAdd: number} | null> | null | 'disabled',
+ *   cloudflare: {total: number, toAdd: number | null, capacity: number} | null,
+ *   cdnfly: {existing: number, toAdd: number | null} | null | 'disabled',
+ *   goedge: Array<{listId: string, existing: number, toAdd: number | null} | null> | null | 'disabled',
  * }} ProbeReport
  */
 
@@ -41,16 +43,21 @@ export async function probe(cfg, fetchImpl, nowMs = Date.now()) {
   const current = await fetchCfItems(cfg, fetchImpl);
   /** @type {ProbeReport['cloudflare']} */
   let cloudflare = null;
-  // The mirrors follow the Cloudflare list as it would stand after the run.
-  // Without a Cloudflare read, diff them against the feeds so their reads are
-  // still exercised; the report is failed either way.
-  let refSet = merged;
+  // main() aborts on an empty feed set before Cloudflare, and on a failed
+  // Cloudflare read before the mirrors. The mirrors follow the Cloudflare
+  // list as it would stand after the run.
+  /** @type {Set<string> | null} */
+  let mirrorSet = null;
   if (current !== null) {
-    const toAdd = computeToAdd(merged, current.set);
-    cloudflare = { total: current.total, toAdd: toAdd.length, capacity: MAX_ITEMS };
-    refSet = new Set([...current.set, ...toAdd]);
+    const toAdd = merged.size > 0 ? computeToAdd(merged, current.set) : null;
+    cloudflare = { total: current.total, toAdd: toAdd && toAdd.length, capacity: MAX_ITEMS };
+    if (toAdd) mirrorSet = mirrorSetOf(new Set([...current.set, ...toAdd]));
   }
-  const mirrorSet = mirrorSetOf(refSet);
+  /**
+   * Mirror entries a real run would add to `existing`, limited to `family`.
+   * @param {Set<string>} existing @param {(e: string) => boolean} [family]
+   */
+  const plan = (existing, family = () => true) => (mirrorSet === null ? null : computeToAdd([...mirrorSet].filter(family), existing).length);
 
   /** @type {ProbeReport['cdnfly']} */
   let cdnfly = 'disabled';
@@ -60,7 +67,7 @@ export async function probe(cfg, fetchImpl, nowMs = Date.now()) {
       cdnfly = null;
     } else {
       const existing = cdnflyBlackSet(value.custom_black);
-      cdnfly = { existing: existing.size, toAdd: computeToAdd(mirrorSet, existing).length };
+      cdnfly = { existing: existing.size, toAdd: plan(existing) };
     }
   }
 
@@ -78,7 +85,7 @@ export async function probe(cfg, fetchImpl, nowMs = Date.now()) {
       goedge = [];
       for (const [listId, family] of targets) {
         const cur = await goedgeExportList(g, session, listId, fetchImpl, nowMs);
-        goedge.push(cur === null ? null : { listId, existing: cur.size, toAdd: computeToAdd([...mirrorSet].filter(family), cur).length });
+        goedge.push(cur === null ? null : { listId, existing: cur.size, toAdd: plan(cur, family) });
       }
     }
   }
