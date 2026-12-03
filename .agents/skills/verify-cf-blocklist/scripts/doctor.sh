@@ -3,7 +3,7 @@
 # Prints config key NAMES only, never values. Usage: doctor.sh [env-file]
 set -uo pipefail
 ROOT=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
-ENV_FILE=${1:-$ROOT/.env}
+ENV_FILE=$(realpath -m -- "${1:-$ROOT/.env}") # resolve against the caller's cwd, before any cd
 fail() { echo "doctor: FAIL $*" >&2; exit 1; }
 
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' || fail "node $(node --version) < 20"
