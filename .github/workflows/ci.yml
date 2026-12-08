@@ -32,5 +32,7 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Run offline tests
         run: npm test
+      - name: Offline end-to-end against fake servers
+        run: npm run verify:offline
       - name: Typecheck
         run: npm run typecheck

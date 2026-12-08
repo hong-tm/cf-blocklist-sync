@@ -107,6 +107,17 @@ node verify_readonly.js --env-file <path>
 
 This is a dry run of one sync against the real services. It fetches both feeds, reads the Cloudflare list, the cdnfly WAF config and the GoEdge exports, computes the same add-only diffs, and prints what a real sync would add. It never writes. Every `fetch` goes through a guard (`src/readonly.js`) that refuses non-GET requests, and an independent wire log must show no write request or the run fails. The one POST it allows is the GoEdge login, which creates a panel session and changes no list. The final `[VERIFY] PASS` line means every read worked and nothing was written; exit code `1` means a read failed or a write was attempted. Unlike `npm run sync`, it is safe to run at any time. Agent runbook: `.agents/skills/verify-cf-blocklist/SKILL.md`.
 
+## Dry run and offline verification
+
+```bash
+node run_sync.js --dry-run     # or DRY_RUN=1; add --env-file <path> to pick the config
+npm run verify:offline
+```
+
+`--dry-run` computes the diff a real sync would write and prints it per target (`[DRY-RUN] cloudflare: would add N`, then one `+ entry` line each). It runs behind the same read-only guard and wire log as `npm run verify`, so any write request fails the run (exit `1`) instead of leaving the process. One attempt, no retry.
+
+`npm run verify:offline` needs no credentials. `test_e2e_fakes.js` starts fake feed, Cloudflare, cdnfly and GoEdge servers on loopback ports (`test/fakes/`) and runs the real `main()`, `run_sync.js` and `verify_readonly.js` against them: exact adds per target, an idempotent second run, no private range sent anywhere, and the GET-only guard. `CF_API_BASE_URL` (default `https://api.cloudflare.com/client/v4`) is the test seam that points the Cloudflare client at a fake; leave it unset in production.
+
 ## Deploy
 
 Production schedules the sync with pm2:

@@ -10,16 +10,15 @@
  *
  * Write protection is enforced in code, not by convention:
  * - globalThis.fetch and the fetch handed to every client are a read-only
- *   guard (src/readonly.js) that refuses non-GET requests before sending.
+ *   guard (src/readonly.js, wired up by guardedProbe in src/probe.js) that
+ *   refuses non-GET requests before sending.
  *   The single exception is the GoEdge login form POST, matched by exact URL.
  * - An independent wire log (undici diagnostics channel) must show no write
  *   request; if it does, the run fails.
  */
 import { parseArgs } from 'node:util';
 import { loadConfig, ENV_FILE } from './src/config.js';
-import { trimTrailingSlash } from './src/http.js';
-import { readOnlyFetch, watchWire, wireWrites, unobserved, describeUrl } from './src/readonly.js';
-import { probe } from './src/probe.js';
+import { guardedProbe } from './src/probe.js';
 
 // Print only e.stack, never the error object: an ERR_INVALID_URL carries its
 // input (a feed URL with a secret query string) as a property.
@@ -31,13 +30,7 @@ process.on('uncaughtException', (e) => {
 const { values } = parseArgs({ options: { 'env-file': { type: 'string' } } });
 const cfg = loadConfig(values['env-file'] ?? ENV_FILE);
 
-const allowPost = cfg.goedge ? [`${trimTrailingSlash(cfg.goedge.baseUrl)}/`] : [];
-const wire = watchWire();
-const guard = readOnlyFetch({ allowPost }, globalThis.fetch);
-globalThis.fetch = guard.fetch; // default `fetchImpl = fetch` params resolve to the guard too
-
-const report = await probe(cfg, guard.fetch);
-wire.stop();
+const { report, wire, guard, failures } = await guardedProbe(cfg);
 
 /** @param {number | null} toAdd */
 const would = (toAdd) => (toAdd === null ? 'no plan (a real run aborts before this step)' : `would add ${toAdd}`);
@@ -55,22 +48,13 @@ else for (const l of report.goedge) console.log(l ? `  goedge list ${l.listId}: 
 
 /** @type {Map<string, number>} */
 const byHost = new Map();
-for (const r of wire.requests) {
+for (const r of wire) {
   const key = `${r.method} ${new URL(r.url).host}`;
   byHost.set(key, (byHost.get(key) ?? 0) + 1);
 }
-console.log(`\n[VERIFY] network: ${wire.requests.length} requests created by undici, ${guard.forwarded.length} passed the guard`);
+console.log(`\n[VERIFY] network: ${wire.length} requests created by undici, ${guard.forwarded.length} passed the guard`);
 for (const [key, n] of [...byHost].sort()) console.log(`  ${key} x${n}`);
 
-const leaked = wireWrites(wire.requests, allowPost);
-const failures = [
-  ...guard.blocked.map((r) => `guard refused ${r.method} ${describeUrl(r.url)} (a code path tried to write)`),
-  ...leaked.map((r) => `write request reached the wire: ${r.method} ${describeUrl(r.url)}`),
-  // Every forwarded request must appear in the wire log, or its "no writes"
-  // would be vacuous. Redirect hops only add wire records.
-  ...unobserved(guard.forwarded, wire.requests).map((r) => `wire log missed a forwarded ${r.method} ${describeUrl(r.url)}`),
-  ...(report.ok ? [] : ['at least one read failed (see [ERROR] lines above)']),
-];
 for (const f of failures) console.error(`[VERIFY] FAIL ${f}`);
 console.log(failures.length === 0
   ? '[VERIFY] PASS every read worked; no write request left the process'
