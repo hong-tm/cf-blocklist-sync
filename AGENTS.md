@@ -23,12 +23,15 @@ Syncs IPv4/IPv6 blocklist feeds into a Cloudflare List, then mirrors that refere
 │   ├── cloudflare.js      # Cloudflare Lists client: cursor read, batched POST, MAX_ITEMS
 │   ├── cdn_cdnfly.js      # cdnfly WAF openresty config client (read value, append, full PUT)
 │   ├── cdn_goedge.js      # GoEdge EdgeAdmin client: CSRF/login, export, multipart import
-│   ├── probe.js           # read-only dry run of one sync: every read, same diffs, no write call
+│   ├── probe.js           # read-only dry run of one sync: every read, same diffs, no write call; guardedProbe adds both write guards
+│   ├── dry_run.js         # `run_sync.js --dry-run`: print the probe's per-target diff
 │   └── readonly.js        # read-only fetch guard + undici wire log used by the probe
 ├── test_sync_blocklist.js # node:test; injected fetchImpl stubs
 ├── test_cdn_cdnfly.js     # node:test; injected fetchImpl stubs
 ├── test_cdn_goedge.js     # node:test; injected fetchImpl + clock (nowMs) stubs
 ├── test_readonly.js       # node:test; guard refuses writes, wire log catches a bypass
+├── test_e2e_fakes.js      # node:test; real main()/run_sync.js/verify_readonly.js vs the fakes in test/fakes/
+├── test/fakes/            # node:http fake feed/Cloudflare/cdnfly/GoEdge servers + loopback-only fetch preloads
 ├── ecosystem.config.cjs   # pm2 app def — the production scheduler (one-shot, cron_restart, bounded retry)
 ├── tsconfig.json          # strict checkJs config driving `npm run typecheck`
 ├── package.json           # scripts (sync/verify/test/typecheck) + ipaddr.js dep
@@ -108,6 +111,8 @@ npm run sync                # or: node run_sync.js — one-shot sync; writes the
 npm test                    # node --test "test_*.js"
 npm run typecheck           # tsc --noEmit (strict checkJs over *.js/*.cjs)
 npm run verify              # read-only live probe; safe any time
+npm run verify:offline      # e2e against local fake Cloudflare/cdnfly/GoEdge servers (test/fakes/); no credentials
+node run_sync.js --dry-run  # print the per-target diff, send no write (read-only guard + wire log); needs the live .env
 pm2 start ecosystem.config.cjs && pm2 save   # enable the daily run (systemd timer variant: keep it disabled)
 ```
 Exit-code contract: `0` = success (including "nothing to add"); `1` = at least one failure.

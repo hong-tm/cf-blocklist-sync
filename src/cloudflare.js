@@ -7,7 +7,7 @@
 // - All mutations are async and return an operation_id.
 
 import { normalizeCfItem } from './ip.js';
-import { FETCH_TIMEOUT_MS, PUSH_TIMEOUT_MS, timedOut } from './http.js';
+import { FETCH_TIMEOUT_MS, PUSH_TIMEOUT_MS, timedOut, trimTrailingSlash } from './http.js';
 
 /** @typedef {import('./config.js').Config} Config */
 
@@ -30,13 +30,21 @@ const CF_BATCH_SIZE = 500; // items per POST; steady-state deltas are far smalle
 const CF_MAX_PAGES = 200; // pagination safety bound (500 * 200 = 100k items)
 const CF_OP_POLL_MS = 1000; // delay between bulk operation status reads
 const CF_OP_MAX_POLLS = 120; // give up on one bulk operation after about 2 minutes
+const CF_API_DEFAULT = 'https://api.cloudflare.com/client/v4';
+
+/**
+ * Account-scoped Lists API root. CF_API_BASE_URL (config.cfApiBase) overrides
+ * the host so offline tests can use a local fake.
+ * @param {Config} cfg
+ */
+const cfAccountRoot = (cfg) => `${trimTrailingSlash(cfg.cfApiBase ?? CF_API_DEFAULT)}/accounts/${cfg.cfAccountId}`;
 
 /**
  * @param {Config} cfg
  * @param {string | undefined} cursor
  */
 function cfItemsUrl(cfg, cursor) {
-  const base = `https://api.cloudflare.com/client/v4/accounts/${cfg.cfAccountId}/rules/lists/${cfg.cfListId}/items`;
+  const base = `${cfAccountRoot(cfg)}/rules/lists/${cfg.cfListId}/items`;
   const params = new URLSearchParams({ per_page: String(CF_PAGE_SIZE) });
   if (cursor) params.set('cursor', cursor);
   return `${base}?${params}`;
@@ -97,7 +105,7 @@ export async function fetchCfItems(cfg, fetchImpl = fetch) {
  * @returns {Promise<boolean>} true only when the operation completed
  */
 async function waitForOperation(cfg, operationId, fetchImpl, sleep) {
-  const url = `https://api.cloudflare.com/client/v4/accounts/${cfg.cfAccountId}/rules/lists/bulk_operations/${operationId}`;
+  const url = `${cfAccountRoot(cfg)}/rules/lists/bulk_operations/${operationId}`;
   for (let poll = 0; poll < CF_OP_MAX_POLLS; poll++) {
     if (poll > 0) await sleep(CF_OP_POLL_MS);
     const res = await fetchImpl(url, {
@@ -132,7 +140,7 @@ async function waitForOperation(cfg, operationId, fetchImpl, sleep) {
  * @returns {Promise<boolean>}
  */
 export async function addItemsToCf(cfg, items, fetchImpl = fetch, sleep = delay) {
-  const url = `https://api.cloudflare.com/client/v4/accounts/${cfg.cfAccountId}/rules/lists/${cfg.cfListId}/items`;
+  const url = `${cfAccountRoot(cfg)}/rules/lists/${cfg.cfListId}/items`;
   let done = 0;
   for (let i = 0; i < items.length; i += CF_BATCH_SIZE) {
     const batch = items.slice(i, i + CF_BATCH_SIZE);
