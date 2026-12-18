@@ -492,7 +492,7 @@ test('parseEntry: numeric shorthand, hex and octal are garbage, not IPs', () => 
 
 test('parseEntry: ::a.b.c.d is rejected, not read as the IPv4 address', () => {
   // ipaddr.js reads '::8.8.8.8' as '::ffff:8.8.8.8'; the same address in full is '::808:808'.
-  for (const raw of ['::8.8.8.8', '::10.0.0.1', '::0.0.0.0/12']) assert.equal(parseEntry(raw), null, raw);
+  for (const raw of ['::8.8.8.8', '::0x8.8.8.8', '::10.0.0.1', '::0.0.0.0/12']) assert.equal(parseEntry(raw), null, raw);
   assert.equal(parseEntry('0:0:0:0:0:0:8.8.8.8'), '::808:808');
   assert.equal(parseEntry('::ffff:8.8.8.8'), '8.8.8.8');
 });

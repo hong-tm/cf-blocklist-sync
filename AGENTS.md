@@ -109,7 +109,7 @@ npm run sync                # or: node run_sync.js — one-shot sync; writes the
 npm test                    # node --test "test_*.js"
 npm run typecheck           # tsc --noEmit (strict checkJs over *.js/*.cjs)
 npm run verify              # read-only live probe; safe any time
-npm run oracles             # oracle for src/ip.js + mutation gap check (oracle-gaps); offline, a few minutes
+npm run oracles             # oracle for src/ip.js + mutation gap check (oracle-gaps); offline, a few minutes; needs Node ^20.19.0 || ^22.12.0 || >=24 (Vite + Vitest)
 pm2 start ecosystem.config.cjs && pm2 save   # enable the daily run (systemd timer variant: keep it disabled)
 ```
 Exit-code contract: `0` = success (including "nothing to add"); `1` = at least one failure.

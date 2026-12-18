@@ -19,13 +19,13 @@ const PREFIX_LIMITS = { ipv4: { min: 8, host: 32 }, ipv6: { min: 12, host: 128 }
  * Parse one address strictly. ipaddr.parse alone also accepts shorthand such as
  * '404' (0.0.1.148), hex and octal, so a garbage numeric line would become an IP.
  * IPv6 zone IDs are link-local only and have no meaning in a blocklist.
- * '::8.8.8.8' (the deprecated IPv4-compatible form) is rejected: ipaddr.js reads
+ * '::8.8.8.8' (the deprecated IPv4-compatible form, any numeral base) is rejected: ipaddr.js reads
  * it as '::ffff:8.8.8.8', while the same address written in full parses as
  * '::808:808', so one address would give two entries.
  * @param {string} text
  */
 function parseStrictAddr(text) {
-  if (/^::\d+\.\d+\.\d+\.\d+$/.test(text)) return null;
+  if (/^::[^:]*\./.test(text)) return null;
   if (!ipaddr.isValid(text)) return null;
   const addr = ipaddr.parse(text);
   if (addr instanceof ipaddr.IPv4) return ipaddr.IPv4.isValidFourPartDecimal(text) ? addr : null;
