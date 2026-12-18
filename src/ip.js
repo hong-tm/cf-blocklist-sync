@@ -19,9 +19,13 @@ const PREFIX_LIMITS = { ipv4: { min: 8, host: 32 }, ipv6: { min: 12, host: 128 }
  * Parse one address strictly. ipaddr.parse alone also accepts shorthand such as
  * '404' (0.0.1.148), hex and octal, so a garbage numeric line would become an IP.
  * IPv6 zone IDs are link-local only and have no meaning in a blocklist.
+ * '::8.8.8.8' (the deprecated IPv4-compatible form) is rejected: ipaddr.js reads
+ * it as '::ffff:8.8.8.8', while the same address written in full parses as
+ * '::808:808', so one address would give two entries.
  * @param {string} text
  */
 function parseStrictAddr(text) {
+  if (/^::\d+\.\d+\.\d+\.\d+$/.test(text)) return null;
   if (!ipaddr.isValid(text)) return null;
   const addr = ipaddr.parse(text);
   if (addr instanceof ipaddr.IPv4) return ipaddr.IPv4.isValidFourPartDecimal(text) ? addr : null;
@@ -51,7 +55,7 @@ export function parseEntry(raw) {
     const [, prefix] = ipaddr.parseCIDR(token); // throws on malformed
     if (mapped) {
       // An IPv4-mapped CIDR is an IPv4 range in disguise: ::ffff:1.2.3.0/120 == 1.2.3.0/24.
-      if (prefix < 96) return null; // spans non-mapped space
+      // A prefix below 96 spans non-mapped space; it lands below the IPv4 minimum.
       const v4 = addr.toIPv4Address();
       const v4prefix = prefix - 96;
       if (v4prefix === 32) return v4.toString();
@@ -84,10 +88,12 @@ export function normalizeCfItem(raw) {
 
 // Blocked ranges by family, as [first, last] BigInt pairs. A CIDR is blocked
 // when it OVERLAPS any of them — 172.0.0.0/8 contains 172.16.0.0/12 — so a
-// spanning range cannot smuggle internal space onto the WAFs.
+// spanning range cannot smuggle internal space onto the WAFs. The broadcast
+// address matches NON_PUBLIC_RANGES for a single address; ::ffff:0:0/96 holds
+// every IPv4-mapped address, so an IPv6 range covering it covers 10.0.0.0/8.
 const BLOCKED_CIDRS = {
-  ipv4: ['0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4'],
-  ipv6: ['::/128', '::1/128', 'fe80::/10', 'fc00::/7', 'ff00::/8'],
+  ipv4: ['0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4', '255.255.255.255/32'],
+  ipv6: ['::/128', '::1/128', '::ffff:0:0/96', 'fe80::/10', 'fc00::/7', 'ff00::/8'],
 };
 
 /**

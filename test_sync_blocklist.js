@@ -490,6 +490,13 @@ test('parseEntry: numeric shorthand, hex and octal are garbage, not IPs', () => 
   }
 });
 
+test('parseEntry: ::a.b.c.d is rejected, not read as the IPv4 address', () => {
+  // ipaddr.js reads '::8.8.8.8' as '::ffff:8.8.8.8'; the same address in full is '::808:808'.
+  for (const raw of ['::8.8.8.8', '::10.0.0.1', '::0.0.0.0/12']) assert.equal(parseEntry(raw), null, raw);
+  assert.equal(parseEntry('0:0:0:0:0:0:8.8.8.8'), '::808:808');
+  assert.equal(parseEntry('::ffff:8.8.8.8'), '8.8.8.8');
+});
+
 test('parseEntry: zone IDs and prefixes outside the Cloudflare limits are rejected', () => {
   for (const raw of ['fe80::1%eth0', 'fe80::1%eth0/64', '0.0.0.0/0', '1.0.0.0/7', '::/0', '2000::/11', '1.2.3.4/33', '::/129', '1.2.3.4/x']) {
     assert.equal(parseEntry(raw), null, raw);
@@ -615,6 +622,8 @@ test('isPrivateOrLocal: private/local ranges true, public and documentation fals
   // Spanning CIDRs: overlap with a blocked range, not just the first address.
   assert.equal(isPrivateOrLocal('172.0.0.0/8'), true); // contains 172.16.0.0/12
   assert.equal(isPrivateOrLocal('100.0.0.0/8'), true); // contains 100.64.0.0/10
+  assert.equal(isPrivateOrLocal('255.255.255.254/31'), true); // contains the broadcast address
+  assert.equal(isPrivateOrLocal('::fffe:0:0/95'), true); // covers ::ffff:10.0.0.0/104
   assert.equal(isPrivateOrLocal('23.0.0.0/8'), false);
   assert.equal(isPrivateOrLocal('2001:db8:abcd::/48'), false);
 });
