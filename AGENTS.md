@@ -29,6 +29,7 @@ Syncs IPv4/IPv6 blocklist feeds into a Cloudflare List, then mirrors that refere
 ├── test_cdn_cdnfly.js     # node:test; injected fetchImpl stubs
 ├── test_cdn_goedge.js     # node:test; injected fetchImpl + clock (nowMs) stubs
 ├── test_readonly.js       # node:test; guard refuses writes, wire log catches a bypass
+├── oracles/               # @tanstack/oracles property oracles (Vitest, run via `npm run oracles`)
 ├── ecosystem.config.cjs   # pm2 app def — the production scheduler (one-shot, cron_restart, bounded retry)
 ├── tsconfig.json          # strict checkJs config driving `npm run typecheck`
 ├── package.json           # scripts (sync/verify/test/typecheck) + ipaddr.js dep
@@ -108,6 +109,7 @@ npm run sync                # or: node run_sync.js — one-shot sync; writes the
 npm test                    # node --test "test_*.js"
 npm run typecheck           # tsc --noEmit (strict checkJs over *.js/*.cjs)
 npm run verify              # read-only live probe; safe any time
+npm run oracles             # oracle for src/ip.js + mutation gap check (oracle-gaps); offline, a few minutes; needs Node ^20.19.0 || ^22.12.0 || >=24 (Vite + Vitest)
 pm2 start ecosystem.config.cjs && pm2 save   # enable the daily run (systemd timer variant: keep it disabled)
 ```
 Exit-code contract: `0` = success (including "nothing to add"); `1` = at least one failure.

@@ -10,14 +10,18 @@
     "sync": "node run_sync.js",
     "verify": "node verify_readonly.js",
     "test": "node --test \"test_*.js\"",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "oracles": "tsc -p tsconfig.oracles.json && oracle-gaps --package . --source src/ip.js --seed 1"
   },
   "dependencies": {
     "ipaddr.js": "^2.5.0"
   },
   "license": "MIT",
   "devDependencies": {
+    "@tanstack/oracles": "^0.0.1",
     "@types/node": "^22.20.2",
-    "typescript": "^7.0.2"
+    "fast-check": "^4.11.0",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.12"
   }
 }
