@@ -13,6 +13,6 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["*.js", "*.cjs", "src/**/*.js"],
+  "include": ["*.js", "*.cjs", "src/**/*.js", "bench/**/*.js"],
   "exclude": ["test_*.js", "node_modules"]
 }

@@ -9,6 +9,7 @@
   "scripts": {
     "sync": "node run_sync.js",
     "verify": "node verify_readonly.js",
+    "bench": "node bench/sync_bench.js",
     "test": "node --test \"test_*.js\"",
     "typecheck": "tsc --noEmit",
     "oracles": "tsc -p tsconfig.oracles.json && oracle-gaps --package . --source src/ip.js --seed 1"
