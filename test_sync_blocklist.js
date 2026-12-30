@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseEntry, normalizeCfItem, isPrivateOrLocal } from './src/ip.js';
+import { ACCEPT_ENCODING, discardBody } from './src/http.js';
 import { fetchFeed, mergeFeeds } from './src/feed.js';
 import { computeToAdd } from './src/diff.js';
 import { fetchCfItems, addItemsToCf } from './src/cloudflare.js';
@@ -838,4 +839,75 @@ test('main: when addItemsToCf fails, mirrors still sync pre-existing CF items us
   assert.equal(goedgeExports, 2);
   // Only pre-existing CF item 1.1.1.1 is mirrored; failed delta 2.2.2.2 / 2001:db8::1 are not.
   assert.deepEqual(goedgeImportedIps, ['1.1.1.1']);
+});
+
+test('discardBody: cancels async/sync bodies safely and ignores null, stubs, and errors', async () => {
+  assert.equal(ACCEPT_ENCODING, 'br, gzip, deflate');
+  // Must not throw on null, undefined, minimal stubs, or null body.
+  discardBody(null);
+  discardBody(undefined);
+  discardBody({});
+  discardBody({ body: null });
+  discardBody({ body: {} });
+
+  let syncCanceled = false;
+  discardBody({ body: { cancel: () => { syncCanceled = true; } } });
+  assert.equal(syncCanceled, true);
+
+  let asyncCanceled = false;
+  discardBody({ body: { cancel: async () => { asyncCanceled = true; } } });
+  assert.equal(asyncCanceled, true);
+
+  // Sync throw and async rejection must both be swallowed.
+  discardBody({ body: { cancel: () => { throw new Error('closed'); } } });
+  discardBody({ body: { cancel: () => Promise.reject(new Error('stream aborted')) } });
+  await Promise.resolve();
+});
+
+test('fetchFeed: sends Accept-Encoding: br, gzip, deflate and cancels body on !res.ok', async () => {
+  let seenHeaders;
+  let canceled = false;
+  const { code: okRes } = await quiet(async () => {
+    const res = await fetchFeed('https://feeds.example/v4.txt', async (_url, opts) => {
+      seenHeaders = opts.headers;
+      return textResponse('1.2.3.4\n');
+    });
+    return res;
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(seenHeaders['Accept-Encoding'], 'br, gzip, deflate');
+
+  // !res.ok with a real-like body calls body.cancel()
+  const { code: errWithBody } = await quiet(() => fetchFeed('https://feeds.example/v4.txt', async () => ({
+    ok: false,
+    status: 503,
+    body: { cancel: async () => { canceled = true; } },
+  })));
+  assert.equal(errWithBody.ok, false);
+  assert.equal(canceled, true);
+
+  // !res.ok with a minimal stub lacking .body remains safe
+  const { code: errNoBody } = await quiet(() => fetchFeed('https://feeds.example/v4.txt', async () => ({
+    ok: false,
+    status: 500,
+  })));
+  assert.equal(errNoBody.ok, false);
+});
+
+test('Cloudflare requests advertise Accept-Encoding: br, gzip, deflate without Content-Encoding', async () => {
+  const seen = [];
+  const fetchImpl = async (url, opts) => {
+    seen.push({ url, method: opts.method ?? 'GET', headers: opts.headers });
+    if (url.includes('/bulk_operations/')) return OP_COMPLETED();
+    if (opts.method === 'POST') return fakeResponse({ success: true, result: { operation_id: 'op-1' } });
+    return fakeResponse({ success: true, result: [{ ip: '1.1.1.1' }], result_info: {} });
+  };
+  const fetched = await fetchCfItems(CFG, fetchImpl);
+  assert.ok(fetched !== null);
+  assert.equal(await addItemsToCf(CFG, ['2.2.2.2'], fetchImpl, async () => {}), true);
+  assert.equal(seen.length, 3); // GET items, POST items, GET bulk_operations
+  for (const req of seen) {
+    assert.equal(req.headers['Accept-Encoding'], 'br, gzip, deflate', `${req.method} ${req.url}`);
+    assert.equal(req.headers['Content-Encoding'], undefined, `${req.method} ${req.url}`);
+  }
 });

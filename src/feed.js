@@ -1,7 +1,7 @@
 // Feed fetching plus feed merging (the union of all feed entries).
 
 import { parseEntry } from './ip.js';
-import { FETCH_TIMEOUT_MS, timedOut } from './http.js';
+import { ACCEPT_ENCODING, FETCH_TIMEOUT_MS, discardBody, timedOut } from './http.js';
 
 /**
  * @typedef {{entries: Set<string>, rejected: number, ok: boolean}} FeedResult
@@ -21,10 +21,14 @@ export async function fetchFeed(url, fetchImpl = fetch) {
   let rejected = 0;
   try {
     const res = await fetchImpl(url, {
-      headers: { 'User-Agent': 'cf-blocklist-sync/1.0' },
+      headers: {
+        'User-Agent': 'cf-blocklist-sync/1.0',
+        'Accept-Encoding': ACCEPT_ENCODING,
+      },
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     if (!res.ok) {
+      discardBody(res);
       console.error(`[ERROR] feed fetch failed (${host}): HTTP ${res.status}`);
       return { entries, rejected, ok: false };
     }

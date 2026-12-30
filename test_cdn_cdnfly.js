@@ -161,3 +161,19 @@ test('cdnflyBlackSet: handles CRLF, whitespace lines, unparseable entries, and n
   const s = cdnflyBlackSet(`1.2.3.4\r\n   \r\nweird-entry\r\n${V6_EXPANDED}`);
   assert.deepEqual(s, new Set(['1.2.3.4', 'weird-entry', V6_COMPRESSED]));
 });
+
+test('cdnfly requests advertise Accept-Encoding: br, gzip, deflate on GET and PUT without Content-Encoding', async () => {
+  const seen = [];
+  const fetchImpl = async (_url, opts) => {
+    seen.push({ method: opts.method ?? 'GET', headers: opts.headers });
+    if (opts.method === 'PUT') return jsonOk({ code: 0, msg: 'ok' });
+    return jsonOk(configPayload({ custom_black: '1.2.3.4' }));
+  };
+  const result = await syncCdnfly(CFG, new Set(['1.2.3.4', '5.6.7.8']), fetchImpl);
+  assert.equal(result.ok, true);
+  assert.equal(seen.length, 2);
+  for (const req of seen) {
+    assert.equal(req.headers['Accept-Encoding'], 'br, gzip, deflate', req.method);
+    assert.equal(req.headers['Content-Encoding'], undefined, req.method);
+  }
+});

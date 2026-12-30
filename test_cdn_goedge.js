@@ -482,3 +482,24 @@ test('prefetchGoedge + syncGoedge: reuses prefetched session/exports and respect
   }, NOW, null);
   assert.deepEqual(failResult, { ok: false, added: 0, existing: 0, error: 'login failed' });
 });
+
+test('GoEdge requests advertise Accept-Encoding: br, gzip, deflate on login, export, and import', async () => {
+  const seen = [];
+  const { fetchImpl: baseFetch } = mockGoedgeServer({
+    v4Export: () => '1.1.1.1,0,ipv4,critical,\n',
+    v6Export: () => '',
+    importResults: () => ({ ok: true }),
+  });
+  const recordingFetch = async (url, opts) => {
+    seen.push({ method: opts?.method ?? 'GET', url, headers: opts?.headers ?? {} });
+    return baseFetch(url, opts);
+  };
+  const result = await syncGoedge(CFG, new Set(['1.1.1.1', '2.2.2.2', '2001:db8::1']), recordingFetch, NOW);
+  assert.equal(result.ok, true);
+  // Login: GET /csrf/token, GET /, POST /; Exports: v4 + v6; Imports: (GET /csrf/token + POST import) x 2
+  assert.equal(seen.length, 9);
+  for (const req of seen) {
+    assert.equal(req.headers['Accept-Encoding'], 'br, gzip, deflate', `${req.method} ${req.url}`);
+    assert.equal(req.headers['Content-Encoding'], undefined, `${req.method} ${req.url}`);
+  }
+});

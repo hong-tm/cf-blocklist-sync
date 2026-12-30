@@ -7,7 +7,7 @@
 // - All mutations are async and return an operation_id.
 
 import { normalizeCfItem } from './ip.js';
-import { FETCH_TIMEOUT_MS, PUSH_TIMEOUT_MS, timedOut } from './http.js';
+import { ACCEPT_ENCODING, FETCH_TIMEOUT_MS, PUSH_TIMEOUT_MS, timedOut } from './http.js';
 
 /** @typedef {import('./config.js').Config} Config */
 
@@ -57,7 +57,10 @@ export async function fetchCfItems(cfg, fetchImpl = fetch) {
   try {
     for (let page = 0; page < CF_MAX_PAGES; page++) {
       const res = await fetchImpl(cfItemsUrl(cfg, cursor), {
-        headers: { Authorization: `Bearer ${cfg.cfAuthToken}` },
+        headers: {
+          Authorization: `Bearer ${cfg.cfAuthToken}`,
+          'Accept-Encoding': ACCEPT_ENCODING,
+        },
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
       const data = /** @type {CfApiResponse | null} */ (await res.json().catch(() => null));
@@ -101,7 +104,10 @@ async function waitForOperation(cfg, operationId, fetchImpl, sleep) {
   for (let poll = 0; poll < CF_OP_MAX_POLLS; poll++) {
     if (poll > 0) await sleep(CF_OP_POLL_MS);
     const res = await fetchImpl(url, {
-      headers: { Authorization: `Bearer ${cfg.cfAuthToken}` },
+      headers: {
+        Authorization: `Bearer ${cfg.cfAuthToken}`,
+        'Accept-Encoding': ACCEPT_ENCODING,
+      },
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     const reply = /** @type {CfOperationResponse | null} */ (await res.json().catch(() => null));
@@ -142,6 +148,7 @@ export async function addItemsToCf(cfg, items, fetchImpl = fetch, sleep = delay)
         headers: {
           Authorization: `Bearer ${cfg.cfAuthToken}`,
           'Content-Type': 'application/json',
+          'Accept-Encoding': ACCEPT_ENCODING,
         },
         body: JSON.stringify(batch.map((ip) => ({ ip }))),
         signal: AbortSignal.timeout(PUSH_TIMEOUT_MS),
