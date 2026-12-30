@@ -298,6 +298,23 @@ test('fetchFeed: unparseable lines counted, comments and blanks not', async () =
   assert.equal(rejected, 1);
 });
 
+test('fetchFeed: CRLF, leading-space comments, and final line without trailing newline', async () => {
+  const body = '  # indented comment\r\n\r\n  1.2.3.4  # inline\r\nbad-line\r\n5.6.7.8';
+  const fetchImpl = async () => textResponse(body);
+  const { entries, rejected, ok } = await fetchFeed('https://feeds.example/v4.txt', fetchImpl);
+  assert.equal(ok, true);
+  assert.deepEqual(entries, new Set(['1.2.3.4', '5.6.7.8']));
+  assert.equal(rejected, 1);
+});
+
+test('mergeFeeds: single non-empty feed returns a fresh Set without aliasing input', () => {
+  const orig = new Set(['1.2.3.4']);
+  const merged = mergeFeeds({ entries: orig, rejected: 0, ok: true }, { entries: new Set(), rejected: 0, ok: false });
+  merged.add('9.9.9.9');
+  assert.deepEqual(orig, new Set(['1.2.3.4']));
+  assert.deepEqual(merged, new Set(['1.2.3.4', '9.9.9.9']));
+});
+
 test('fetchFeed: HTTP error -> empty set, no throw', async () => {
   const errs = [];
   const orig = console.error;

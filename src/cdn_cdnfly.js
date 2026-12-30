@@ -98,9 +98,17 @@ export async function putCdnflyWafConfig(cfg, value, fetchImpl = fetch) {
  */
 export function cdnflyBlackSet(customBlack) {
   const set = new Set();
-  for (const line of customBlack.split(/\r?\n/)) {
-    const norm = normalizeCfItem(line);
-    if (norm !== null) set.add(norm);
+  const len = customBlack.length;
+  let pos = 0;
+  while (pos < len) {
+    const nl = customBlack.indexOf('\n', pos);
+    let end = nl === -1 ? len : nl;
+    if (end > pos && customBlack.charCodeAt(end - 1) === 13) end -= 1;
+    if (end > pos) {
+      const norm = normalizeCfItem(customBlack.slice(pos, end));
+      if (norm !== null) set.add(norm);
+    }
+    pos = nl === -1 ? len : nl + 1;
   }
   return set;
 }
@@ -116,7 +124,8 @@ export function cdnflyBlackSet(customBlack) {
 export function appendToCdnflyBlack(value, toAdd) {
   if (toAdd.length === 0) return 0;
   const trimmed = value.custom_black.replace(/\s+$/, '');
-  value.custom_black = [...(trimmed ? [trimmed] : []), ...toAdd].join('\n');
+  const added = toAdd.join('\n');
+  value.custom_black = trimmed ? `${trimmed}\n${added}` : added;
   return toAdd.length;
 }
 

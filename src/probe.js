@@ -4,7 +4,6 @@
 // so a write would be refused even if one were added here by mistake.
 
 import { fetchFeed, mergeFeeds } from './feed.js';
-import { computeToAdd } from './diff.js';
 import { fetchCfItems, MAX_ITEMS } from './cloudflare.js';
 import { fetchCdnflyWafConfig, cdnflyBlackSet } from './cdn_cdnfly.js';
 import { goedgeLogin, goedgeExportList } from './cdn_goedge.js';
@@ -49,15 +48,38 @@ export async function probe(cfg, fetchImpl, nowMs = Date.now()) {
   /** @type {Set<string> | null} */
   let mirrorSet = null;
   if (current !== null) {
-    const toAdd = merged.size > 0 ? computeToAdd(merged, current.set) : null;
-    cloudflare = { total: current.total, toAdd: toAdd && toAdd.length, capacity: MAX_ITEMS };
-    if (toAdd) mirrorSet = mirrorSetOf(new Set([...current.set, ...toAdd]));
+    let cfToAdd = null;
+    if (merged.size > 0) {
+      cfToAdd = 0;
+      for (const e of merged) {
+        if (!current.set.has(e)) {
+          current.set.add(e);
+          cfToAdd += 1;
+        }
+      }
+      mirrorSet = mirrorSetOf(current.set);
+    }
+    cloudflare = { total: current.total, toAdd: cfToAdd, capacity: MAX_ITEMS };
   }
   /**
    * Mirror entries a real run would add to `existing`, limited to `family`.
    * @param {Set<string>} existing @param {(e: string) => boolean} [family]
+   * @returns {number | null}
    */
-  const plan = (existing, family = () => true) => (mirrorSet === null ? null : computeToAdd([...mirrorSet].filter(family), existing).length);
+  const plan = (existing, family) => {
+    if (mirrorSet === null) return null;
+    let count = 0;
+    if (family) {
+      for (const e of mirrorSet) {
+        if (family(e) && !existing.has(e)) count += 1;
+      }
+    } else {
+      for (const e of mirrorSet) {
+        if (!existing.has(e)) count += 1;
+      }
+    }
+    return count;
+  };
 
   /** @type {ProbeReport['cdnfly']} */
   let cdnfly = 'disabled';
