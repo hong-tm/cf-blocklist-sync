@@ -4,7 +4,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { brotliCompressSync } from 'node:zlib';
 import { readOnlyFetch, watchWire, wireWrites, unobserved, ReadOnlyViolation } from './src/readonly.js';
+import { fetchFeed } from './src/feed.js';
 import { probe } from './src/probe.js';
 import { addItemsToCf } from './src/cloudflare.js';
 import { putCdnflyWafConfig } from './src/cdn_cdnfly.js';
@@ -263,4 +265,58 @@ test('probe preserves null plans on empty feeds and partial GoEdge export failur
   const partialReport = await probe(CFG, readOnlyFetch({ allowPost: [LOGIN] }, partialGoedgeImpl).fetch, Date.UTC(2026, 0, 1));
   assert.equal(partialReport.ok, false);
   assert.deepEqual(partialReport.goedge, [null, { listId: '6', existing: 0, toAdd: 1 }]);
+});
+
+test('fetchFeed transparently decompresses real Brotli responses and watchWire observes them cleanly', async () => {
+  const seenAcceptEncoding = [];
+  const rawBody = '1.1.1.1\n2001:0db8:0000:0000:0000:0000:0000:0001\n# comment\n';
+  const compressed = brotliCompressSync(Buffer.from(rawBody, 'utf-8'));
+
+  const server = createServer((req, res) => {
+    seenAcceptEncoding.push(req.headers['accept-encoding']);
+    if (req.url === '/err') {
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      res.end('service unavailable '.repeat(2048));
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Content-Encoding': 'br',
+    });
+    res.end(compressed);
+  });
+  await new Promise((resolve) => { server.listen(0, '127.0.0.1', () => resolve(undefined)); });
+  const { port } = /** @type {import('node:net').AddressInfo} */ (server.address());
+  const okUrl = `http://127.0.0.1:${port}/feed.txt`;
+  const errUrl = `http://127.0.0.1:${port}/err`;
+  const wire = watchWire();
+  const guard = readOnlyFetch({}, fetch);
+  const origError = console.error;
+  const origLog = console.log;
+  console.error = () => {};
+  console.log = () => {};
+  try {
+    const res = await fetchFeed(okUrl, guard.fetch);
+    assert.equal(res.ok, true);
+    assert.equal(res.rejected, 0);
+    assert.deepEqual(res.entries, new Set(['1.1.1.1', '2001:db8::1']));
+
+    const errRes = await fetchFeed(errUrl, guard.fetch);
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.entries.size, 0);
+  } finally {
+    console.error = origError;
+    console.log = origLog;
+    wire.stop();
+    await new Promise((resolve) => { server.close(() => resolve(undefined)); });
+  }
+
+  assert.deepEqual(seenAcceptEncoding, ['br, gzip, deflate', 'br, gzip, deflate']);
+  const mine = wire.requests.filter((r) => r.url.startsWith(`http://127.0.0.1:${port}`));
+  assert.deepEqual(mine, [
+    { method: 'GET', url: okUrl },
+    { method: 'GET', url: errUrl },
+  ]);
+  assert.deepEqual(wireWrites(mine, []), []);
+  assert.deepEqual(unobserved(guard.forwarded, mine), []);
 });

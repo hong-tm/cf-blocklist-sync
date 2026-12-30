@@ -13,7 +13,7 @@
 
 import { createHash } from 'node:crypto';
 import { normalizeCfItem } from './ip.js';
-import { FETCH_TIMEOUT_MS, PUSH_TIMEOUT_MS, timedOut, trimTrailingSlash } from './http.js';
+import { ACCEPT_ENCODING, FETCH_TIMEOUT_MS, PUSH_TIMEOUT_MS, discardBody, timedOut, trimTrailingSlash } from './http.js';
 import { computeToAdd } from './diff.js';
 
 const IMPORT_BATCH = 500;
@@ -55,7 +55,7 @@ export function parseXViewData(html) {
  * Fetch a single-use CSRF token from /csrf/token (GET, read timeout).
  * Does not catch: errors propagate to the caller's handler, as before.
  * @param {string} base - base URL with the trailing slash already stripped
- * @param {{'User-Agent': string, Cookie?: string}} headers
+ * @param {{'User-Agent': string, 'Accept-Encoding': string, Cookie?: string}} headers
  * @param {typeof fetch} fetchImpl
  * @returns {Promise<{res: Response, data: {code?: number, data?: {token?: string}} | null, token: string | null | undefined}>}
  */
@@ -72,7 +72,7 @@ async function fetchCsrfToken(base, headers, fetchImpl) {
 /**
  * Fetch the login page shell (GET /, read timeout).
  * @param {string} base - base URL with the trailing slash already stripped
- * @param {{'User-Agent': string}} headers
+ * @param {{'User-Agent': string, 'Accept-Encoding': string}} headers
  * @param {typeof fetch} fetchImpl
  * @returns {Promise<Response>}
  */
@@ -112,7 +112,7 @@ function firstCookiePair(headers) {
  */
 export async function goedgeLogin(cfg, fetchImpl = fetch) {
   const base = trimTrailingSlash(cfg.baseUrl);
-  const baseHeaders = { 'User-Agent': UA };
+  const baseHeaders = { 'User-Agent': UA, 'Accept-Encoding': ACCEPT_ENCODING };
 
   try {
     // Both GET /csrf/token and GET / are stateless and independent; overlap them.
@@ -121,12 +121,12 @@ export async function goedgeLogin(cfg, fetchImpl = fetch) {
       fetchLoginPage(base, baseHeaders, fetchImpl),
     ]);
     if (csrfOutcome.status === 'rejected') {
-      if (pageOutcome.status === 'fulfilled') pageOutcome.value?.body?.cancel?.().catch?.(() => {});
+      if (pageOutcome.status === 'fulfilled') discardBody(pageOutcome.value);
       throw csrfOutcome.reason;
     }
     const { res: csrfRes, data: csrfData, token: csrfToken } = csrfOutcome.value;
     if (!csrfRes.ok || !csrfToken) {
-      if (pageOutcome.status === 'fulfilled') pageOutcome.value?.body?.cancel?.().catch?.(() => {});
+      if (pageOutcome.status === 'fulfilled') discardBody(pageOutcome.value);
       console.error(`[ERROR] goedge /csrf/token HTTP ${csrfRes.status}: ${JSON.stringify(csrfData)}`);
       return null;
     }
@@ -178,7 +178,7 @@ export async function goedgeLogin(cfg, fetchImpl = fetch) {
 async function goedgeFetch(cfg, session, path, fetchImpl = fetch) {
   try {
     const res = await fetchImpl(`${trimTrailingSlash(cfg.baseUrl)}${path}`, {
-      headers: { 'User-Agent': UA, Cookie: session.cookie },
+      headers: { 'User-Agent': UA, 'Accept-Encoding': ACCEPT_ENCODING, Cookie: session.cookie },
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     if (!res.ok) {
@@ -287,8 +287,9 @@ export function oneYearExpiry(nowMs = Date.now()) {
  */
 async function goedgeImportBatch(cfg, session, listId, entries, expiredAt, fetchImpl = fetch) {
   const base = trimTrailingSlash(cfg.baseUrl);
+  const authHeaders = { 'User-Agent': UA, 'Accept-Encoding': ACCEPT_ENCODING, Cookie: session.cookie };
   try {
-    const { res: tokenRes, token: csrfToken } = await fetchCsrfToken(base, { 'User-Agent': UA, Cookie: session.cookie }, fetchImpl);
+    const { res: tokenRes, token: csrfToken } = await fetchCsrfToken(base, authHeaders, fetchImpl);
     if (!tokenRes.ok || !csrfToken) {
       console.error(`[ERROR] goedge /csrf/token (import) HTTP ${tokenRes.status}`);
       return { ok: false, landed: 0 };
@@ -302,7 +303,7 @@ async function goedgeImportBatch(cfg, session, listId, entries, expiredAt, fetch
     fd.append('file', new Blob([body], { type: 'text/plain' }), 'blocklist-sync.txt');
     const res = await fetchImpl(`${base}/servers/iplists/import`, {
       method: 'POST',
-      headers: { 'User-Agent': UA, Cookie: session.cookie },
+      headers: authHeaders,
       body: fd,
       signal: AbortSignal.timeout(PUSH_TIMEOUT_MS),
     });

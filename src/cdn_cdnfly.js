@@ -7,7 +7,7 @@
 // Verified live against the panel, 2026-09.
 
 import { normalizeCfItem } from './ip.js';
-import { FETCH_TIMEOUT_MS, PUSH_TIMEOUT_MS, timedOut, trimTrailingSlash } from './http.js';
+import { ACCEPT_ENCODING, FETCH_TIMEOUT_MS, PUSH_TIMEOUT_MS, timedOut, trimTrailingSlash } from './http.js';
 import { computeToAdd } from './diff.js';
 
 const UA = 'cf-blocklist-sync/1.0';
@@ -29,7 +29,12 @@ const UA = 'cf-blocklist-sync/1.0';
  * @param {CdnflyCfg} cfg
  */
 function headers(cfg) {
-  return { 'User-Agent': UA, 'api-key': cfg.apiKey, 'api-secret': cfg.apiSecret };
+  return {
+    'User-Agent': UA,
+    'Accept-Encoding': ACCEPT_ENCODING,
+    'api-key': cfg.apiKey,
+    'api-secret': cfg.apiSecret,
+  };
 }
 
 /**
