@@ -187,3 +187,80 @@ test('without a Cloudflare read the mirrors are read but get no plan (main() wou
   assert.equal(report.ok, false);
   assert.deepEqual(report.cdnfly, { existing: 2, toAdd: null });
 });
+
+test('probe runs feeds, Cloudflare, cdnfly, and GoEdge reads concurrently (including parallel GoEdge exports)', { timeout: 5000 }, async () => {
+  const svc = services();
+  const groups = new Set();
+  let releaseGroups;
+  const allGroupsStarted = new Promise((resolve) => { releaseGroups = resolve; });
+  const exportsSeen = new Set();
+  let releaseExports;
+  const bothExportsStarted = new Promise((resolve) => { releaseExports = resolve; });
+
+  const impl = /** @type {typeof fetch} */ (async (input, init) => {
+    const u = new URL(String(input));
+    if (u.host === 'feed.example') groups.add('feed');
+    else if (u.host === 'api.cloudflare.com') groups.add('cf');
+    else if (u.host === 'cdn.example') groups.add('cdnfly');
+    else if (u.host === 'edge.example' && u.pathname === '/csrf/token') groups.add('goedge');
+    if (groups.size === 4) releaseGroups();
+
+    if (u.host !== 'edge.example' || u.pathname === '/csrf/token') {
+      await allGroupsStarted;
+    }
+    if (u.pathname === '/servers/iplists/exportData') {
+      exportsSeen.add(u.searchParams.get('listId'));
+      if (exportsSeen.size === 2) releaseExports();
+      await bothExportsStarted;
+    }
+    if (String(input) === LOGIN && !init?.method) {
+      await svc.impl(input, init);
+      return new Response('<script>window.X_VIEW_DATA = {"token":"p"};</script>');
+    }
+    return svc.impl(input, init);
+  });
+
+  const guard = readOnlyFetch({ allowPost: [LOGIN] }, impl);
+  const report = await probe(CFG, guard.fetch, Date.UTC(2026, 0, 1));
+  assert.equal(report.ok, true);
+  assert.equal(groups.size, 4);
+  assert.equal(exportsSeen.size, 2);
+  assert.deepEqual(report.cloudflare, { total: 1, toAdd: 3, capacity: 10_000 });
+  assert.deepEqual(report.cdnfly, { existing: 2, toAdd: 2 });
+  assert.deepEqual(report.goedge, [{ listId: '4', existing: 1, toAdd: 2 }, { listId: '6', existing: 0, toAdd: 1 }]);
+  assert.equal(guard.blocked.length, 0);
+});
+
+test('probe preserves null plans on empty feeds and partial GoEdge export failures', async () => {
+  const svc = services();
+  const emptyFeedImpl = /** @type {typeof fetch} */ (async (input, init) => {
+    const u = new URL(String(input));
+    if (u.host === 'feed.example') return new Response('');
+    if (String(input) === LOGIN && !init?.method) {
+      await svc.impl(input, init);
+      return new Response('<script>window.X_VIEW_DATA = {"token":"p"};</script>');
+    }
+    return svc.impl(input, init);
+  });
+  const emptyReport = await probe(CFG, readOnlyFetch({ allowPost: [LOGIN] }, emptyFeedImpl).fetch, Date.UTC(2026, 0, 1));
+  assert.equal(emptyReport.ok, false);
+  assert.equal(emptyReport.feedEntries, 0);
+  assert.deepEqual(emptyReport.cloudflare, { total: 1, toAdd: null, capacity: 10_000 });
+  assert.deepEqual(emptyReport.cdnfly, { existing: 2, toAdd: null });
+  assert.deepEqual(emptyReport.goedge, [{ listId: '4', existing: 1, toAdd: null }, { listId: '6', existing: 0, toAdd: null }]);
+
+  const partialGoedgeImpl = /** @type {typeof fetch} */ (async (input, init) => {
+    const u = new URL(String(input));
+    if (u.pathname === '/servers/iplists/exportData' && u.searchParams.get('listId') === '4') {
+      return new Response('err', { status: 500 });
+    }
+    if (String(input) === LOGIN && !init?.method) {
+      await svc.impl(input, init);
+      return new Response('<script>window.X_VIEW_DATA = {"token":"p"};</script>');
+    }
+    return svc.impl(input, init);
+  });
+  const partialReport = await probe(CFG, readOnlyFetch({ allowPost: [LOGIN] }, partialGoedgeImpl).fetch, Date.UTC(2026, 0, 1));
+  assert.equal(partialReport.ok, false);
+  assert.deepEqual(partialReport.goedge, [null, { listId: '6', existing: 0, toAdd: 1 }]);
+});
