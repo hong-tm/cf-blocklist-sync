@@ -156,3 +156,8 @@ test('appendToCdnflyBlack: an empty field gets no leading blank line', () => {
   assert.equal(appendToCdnflyBlack(value, ['1.1.1.1', '2.2.2.2']), 2);
   assert.equal(value.custom_black, '1.1.1.1\n2.2.2.2');
 });
+
+test('cdnflyBlackSet: handles CRLF, whitespace lines, unparseable entries, and no trailing newline', () => {
+  const s = cdnflyBlackSet(`1.2.3.4\r\n   \r\nweird-entry\r\n${V6_EXPANDED}`);
+  assert.deepEqual(s, new Set(['1.2.3.4', 'weird-entry', V6_COMPRESSED]));
+});

@@ -8,7 +8,11 @@
  * @returns {string[]}
  */
 export function computeToAdd(reference, existing) {
-  const toAdd = [...reference].filter((e) => !existing.has(e));
-  toAdd.sort();
+  /** @type {string[]} */
+  const toAdd = [];
+  for (const e of reference) {
+    if (!existing.has(e)) toAdd.push(e);
+  }
+  if (toAdd.length > 1) toAdd.sort();
   return toAdd;
 }

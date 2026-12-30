@@ -29,11 +29,18 @@ export async function fetchFeed(url, fetchImpl = fetch) {
       return { entries, rejected, ok: false };
     }
     const content = await res.text();
-    for (const line of content.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const entry = parseEntry(line);
+    const len = content.length;
+    let pos = 0;
+    while (pos < len) {
+      const nl = content.indexOf('\n', pos);
+      let end = nl === -1 ? len : nl;
+      if (end > pos && content.charCodeAt(end - 1) === 13) end -= 1;
+      const trimmed = content.slice(pos, end).trim();
+      pos = nl === -1 ? len : nl + 1;
+      if (!trimmed || trimmed.charCodeAt(0) === 35) continue;
+      const entry = parseEntry(trimmed);
       if (entry === null) {
-        if (!line.trim().startsWith('#')) rejected += 1;
+        rejected += 1;
       } else {
         entries.add(entry);
       }
@@ -56,8 +63,21 @@ export async function fetchFeed(url, fetchImpl = fetch) {
  * @returns {Set<string>}
  */
 export function mergeFeeds(...results) {
-  const merged = new Set();
-  for (const r of results) for (const e of r.entries) merged.add(e);
+  let largest = -1;
+  let largestSize = 0;
+  for (let i = 0; i < results.length; i++) {
+    const size = results[i].entries.size;
+    if (size > largestSize) {
+      largestSize = size;
+      largest = i;
+    }
+  }
+  if (largest === -1) return new Set();
+  const merged = new Set(results[largest].entries);
+  for (let i = 0; i < results.length; i++) {
+    if (i === largest) continue;
+    for (const e of results[i].entries) merged.add(e);
+  }
   return merged;
 }
 

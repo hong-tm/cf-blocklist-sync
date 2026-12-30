@@ -298,3 +298,45 @@ test('goedgeExportList: expired entries count as absent (re-added next run), per
   const s = await goedgeExportList(EXPORT_CFG, { cookie: 'c=1' }, '4', fetchImpl, 1_000_000);
   assert.deepEqual(s, new Set(['9.9.9.9', '7.7.7.7']));
 });
+
+test('goedgeExportList: handles 0, 1, and 2+ commas, CRLF, empty/non-numeric expiry, and no trailing newline', async () => {
+  const body = [
+    '1.1.1.1',                         // 0 commas
+    '2.2.2.2,0',                       // 1 comma, permanent
+    '3.3.3.3,999',                     // 1 comma, expired
+    '4.4.4.4,2000000000',              // 1 comma, live
+    '5.5.5.5,,ipv4,critical,',         // empty expiry (Number('') === 0 -> live)
+    '6.6.6.6,not-a-num,ipv4',          // non-numeric expiry (NaN -> live)
+    ',2000000000,ipv4',                // empty field 0 -> skipped
+    '   ',                             // whitespace only -> skipped
+    '7.7.7.7,0,ipv4,critical,',        // 2+ commas, no trailing newline
+  ].join('\r\n');
+  const fetchImpl = async () => ({ ok: true, status: 200, text: async () => body });
+  const s = await goedgeExportList(EXPORT_CFG, { cookie: 'c=1' }, '4', fetchImpl, 1_000_000);
+  assert.deepEqual(s, new Set(['1.1.1.1', '2.2.2.2', '4.4.4.4', '5.5.5.5', '6.6.6.6', '7.7.7.7']));
+});
+
+test('syncGoedge: multi-batch import advances offset and handles partial landing mid-run', async () => {
+  const ips = Array.from({ length: 1050 }, (_, i) => `23.${Math.floor(i / 256)}.${i % 256}.1`);
+  const state = { v4: '' };
+  let batchNum = 0;
+  const { fetchImpl, imports } = mockGoedgeServer({
+    v4Export: () => state.v4,
+    v6Export: () => '',
+    importResults: (entry) => {
+      batchNum += 1;
+      if (batchNum === 2) {
+        // Second batch fails after applying first 200 entries.
+        state.v4 += entry.lines.slice(0, 200).map((l) => `${l},ipv4,critical,\n`).join('');
+        return { ok: false };
+      }
+      state.v4 += entry.lines.map((l) => `${l},ipv4,critical,\n`).join('');
+      return { ok: true };
+    },
+  });
+  const result = await syncGoedge(CFG, new Set(ips), fetchImpl, NOW);
+  assert.equal(result.ok, true);
+  assert.equal(result.added, 1050);
+  // Batch 1: 500 ok, Batch 2: 500 fails (200 landed), Batch 3: 350 remaining ok.
+  assert.deepEqual(imports.map((i) => i.lines.length), [500, 500, 350]);
+});

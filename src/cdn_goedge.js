@@ -192,17 +192,44 @@ export async function goedgeExportList(cfg, session, listId, fetchImpl = fetch, 
   }
   const set = new Set();
   const nowSec = Math.floor(nowMs / 1000);
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    const parts = line.split(',');
-    // Entries carry an expiry (unix seconds, 0 = never). An expired entry is
-    // dead weight: count it as absent so the sync re-adds it with a fresh
-    // expiry instead of trusting a dead entry as coverage. Harmless if the
-    // panel already filters expired entries out of the export.
-    const expiredAt = Number(parts[1]);
-    if (Number.isFinite(expiredAt) && expiredAt > 0 && expiredAt < nowSec) continue;
-    const norm = normalizeCfItem(parts[0].trim());
-    if (norm !== null) set.add(norm);
+  const len = text.length;
+  let nextComma = text.indexOf(',');
+  let pos = 0;
+  while (pos < len) {
+    const nl = text.indexOf('\n', pos);
+    let end = nl === -1 ? len : nl;
+    if (end > pos && text.charCodeAt(end - 1) === 13) end -= 1;
+    const nextPos = nl === -1 ? len : nl + 1;
+    if (end > pos) {
+      if (nextComma !== -1 && nextComma < pos) {
+        nextComma = text.indexOf(',', pos);
+      }
+      const c1 = nextComma !== -1 && nextComma < end ? nextComma : -1;
+      let field0End = end;
+      let expired = false;
+      if (c1 !== -1) {
+        field0End = c1;
+        const c2raw = text.indexOf(',', c1 + 1);
+        nextComma = c2raw;
+        const expStart = c1 + 1;
+        const expEnd = c2raw !== -1 && c2raw < end ? c2raw : end;
+        if (expEnd > expStart && !(expEnd === expStart + 1 && text.charCodeAt(expStart) === 48)) {
+          // Entries carry an expiry (unix seconds, 0 = never). An expired entry is
+          // dead weight: count it as absent so the sync re-adds it with a fresh
+          // expiry instead of trusting a dead entry as coverage. Harmless if the
+          // panel already filters expired entries out of the export.
+          const expiredAt = Number(text.slice(expStart, expEnd));
+          if (Number.isFinite(expiredAt) && expiredAt > 0 && expiredAt < nowSec) {
+            expired = true;
+          }
+        }
+      }
+      if (!expired && field0End > pos) {
+        const norm = normalizeCfItem(text.slice(pos, field0End));
+        if (norm !== null) set.add(norm);
+      }
+    }
+    pos = nextPos;
   }
   return set;
 }
@@ -242,8 +269,9 @@ async function goedgeImportBatch(cfg, session, listId, entries, expiredAt, fetch
     const fd = new FormData();
     fd.append('listId', listId);
     fd.append('csrfToken', csrfToken);
-    const lines = entries.map((e) => `${e},${expiredAt}`);
-    fd.append('file', new Blob([`${lines.join('\n')}\n`], { type: 'text/plain' }), 'blocklist-sync.txt');
+    const suffix = `,${expiredAt}\n`;
+    const body = entries.length > 0 ? `${entries.join(suffix)}${suffix}` : '\n';
+    fd.append('file', new Blob([body], { type: 'text/plain' }), 'blocklist-sync.txt');
     const res = await fetchImpl(`${base}/servers/iplists/import`, {
       method: 'POST',
       headers: { 'User-Agent': UA, Cookie: session.cookie },
@@ -289,30 +317,37 @@ function isV6(entry) {
  * @returns {Promise<number>} number of entries confirmed added
  */
 async function importIntoList(cfg, session, listId, toAdd, expiredAt, fetchImpl = fetch, nowMs = Date.now()) {
-  let pending = [...toAdd];
+  let pending = toAdd;
+  let offset = 0;
   let added = 0;
-  while (pending.length > 0) {
-    const batch = pending.slice(0, IMPORT_BATCH);
+  while (offset < pending.length) {
+    const batch = pending.slice(offset, offset + IMPORT_BATCH);
     const first = await goedgeImportBatch(cfg, session, listId, batch, expiredAt, fetchImpl);
     if (first.ok) {
       added += first.landed;
-      pending = pending.slice(batch.length);
+      offset += batch.length;
       continue;
     }
     const existing = await goedgeExportList(cfg, session, listId, fetchImpl, nowMs);
     if (existing === null) break;
-    const remaining = pending.filter((e) => !existing.has(e));
-    if (remaining.length < pending.length) {
+    const remainingCount = pending.length - offset;
+    /** @type {string[]} */
+    const remaining = [];
+    for (let i = offset; i < pending.length; i++) {
+      if (!existing.has(pending[i])) remaining.push(pending[i]);
+    }
+    if (remaining.length < remainingCount) {
       // Part of the batch was applied: count it and continue with the rest.
-      added += pending.length - remaining.length;
+      added += remainingCount - remaining.length;
       pending = remaining;
+      offset = 0;
       continue;
     }
     // Nothing landed: retry the same batch once.
     const retry = await goedgeImportBatch(cfg, session, listId, batch, expiredAt, fetchImpl);
     if (!retry.ok) break;
     added += retry.landed;
-    pending = pending.slice(batch.length);
+    offset += batch.length;
   }
   return added;
 }
@@ -335,14 +370,22 @@ export async function syncGoedge(cfg, cfSet, fetchImpl = fetch, nowMs = Date.now
   let added = 0;
   let existing = 0;
 
-  /** @type {[string, (e: string) => boolean][]} */
+  /** @type {string[]} */
+  const v4Wanted = [];
+  /** @type {string[]} */
+  const v6Wanted = [];
+  for (const e of cfSet) {
+    if (isV6(e)) v6Wanted.push(e);
+    else v4Wanted.push(e);
+  }
+
+  /** @type {[string, string[]][]} */
   const targets = [
-    [cfg.v4ListId, (e) => !isV6(e)],
-    [cfg.v6ListId, (e) => isV6(e)],
+    [cfg.v4ListId, v4Wanted],
+    [cfg.v6ListId, v6Wanted],
   ];
 
-  for (const [listId, family] of targets) {
-    const wanted = [...cfSet].filter(family);
+  for (const [listId, wanted] of targets) {
     const cur = await goedgeExportList(cfg, session, listId, fetchImpl, nowMs);
     if (cur === null) {
       ok = false;

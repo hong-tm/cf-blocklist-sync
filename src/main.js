@@ -20,9 +20,14 @@ import { syncGoedge } from './cdn_goedge.js';
  * @returns {number} how many were dropped
  */
 export function dropPrivateEntries(merged) {
-  const localEntries = [...merged].filter(isPrivateOrLocal);
-  for (const e of localEntries) merged.delete(e);
-  return localEntries.length;
+  let dropped = 0;
+  for (const e of merged) {
+    if (isPrivateOrLocal(e)) {
+      merged.delete(e);
+      dropped += 1;
+    }
+  }
+  return dropped;
 }
 
 /**
@@ -33,7 +38,12 @@ export function dropPrivateEntries(merged) {
  * @returns {Set<string>}
  */
 export function mirrorSetOf(refSet) {
-  return new Set([...refSet].filter((e) => parseEntry(e) !== null && !isPrivateOrLocal(e)));
+  /** @type {Set<string>} */
+  const mirror = new Set();
+  for (const e of refSet) {
+    if (parseEntry(e) !== null && !isPrivateOrLocal(e)) mirror.add(e);
+  }
+  return mirror;
 }
 
 /**
@@ -51,8 +61,8 @@ export async function syncCloudflare(cfg, feedSet, fetchImpl = fetch) {
   }
 
   let ok = true;
-  let refSet = current.set; // the Cloudflare list, as it stands after this run
-  const toAdd = computeToAdd(feedSet, current.set);
+  const refSet = current.set; // the Cloudflare list, as it stands after this run
+  const toAdd = computeToAdd(feedSet, refSet);
   if (toAdd.length === 0) {
     console.log(`[SUCCESS] Cloudflare list already up to date (feed: ${feedSet.size} entries, list: ${current.total} items, nothing to add)`);
   } else {
@@ -62,7 +72,7 @@ export async function syncCloudflare(cfg, feedSet, fetchImpl = fetch) {
     ok = await addItemsToCf(cfg, toAdd, fetchImpl);
     if (ok) {
       console.log(`[SUCCESS] added ${toAdd.length} new items to the Cloudflare list (feed: ${feedSet.size}, list total now ~${current.total + toAdd.length})`);
-      refSet = new Set([...current.set, ...toAdd]);
+      for (const e of toAdd) refSet.add(e);
     } else {
       console.error('[ABORT] some Cloudflare batches were rejected; re-run to retry (already-added items are safe to re-POST)');
     }
