@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { md5hex, parseXViewData, goedgeLogin, goedgeExportList, syncGoedge, oneYearExpiry } from './src/cdn_goedge.js';
+import { md5hex, parseXViewData, goedgeLogin, goedgeExportList, prefetchGoedge, syncGoedge, oneYearExpiry } from './src/cdn_goedge.js';
 
 const BASE = 'http://edge.example';
 const CFG = {
@@ -339,4 +339,146 @@ test('syncGoedge: multi-batch import advances offset and handles partial landing
   assert.equal(result.added, 1050);
   // Batch 1: 500 ok, Batch 2: 500 fails (200 landed), Batch 3: 350 remaining ok.
   assert.deepEqual(imports.map((i) => i.lines.length), [500, 500, 350]);
+});
+
+test('goedgeLogin: overlaps GET /csrf/token and GET / concurrently', { timeout: 5000 }, async () => {
+  const started = new Set();
+  let releaseBoth;
+  const bothInFlight = new Promise((resolve) => { releaseBoth = resolve; });
+  const fetchImpl = async (url, opts) => {
+    if (url === `${BASE}/csrf/token`) {
+      started.add('csrf');
+      if (started.size === 2) releaseBoth();
+      await bothInFlight;
+      return jsonOk({ code: 200, data: { token: 'CT1' } });
+    }
+    if (url === `${BASE}/` && opts?.method !== 'POST') {
+      started.add('page');
+      if (started.size === 2) releaseBoth();
+      await bothInFlight;
+      return htmlOk(LOGIN_PAGE);
+    }
+    if (url === `${BASE}/` && opts?.method === 'POST') {
+      return loginOk('mysid=parallel; Path=/');
+    }
+    throw new Error('unexpected: ' + url);
+  };
+  const session = await goedgeLogin(CFG, fetchImpl);
+  assert.deepEqual(session, { cookie: 'mysid=parallel' });
+  assert.equal(started.size, 2);
+});
+
+test('goedgeLogin: CSRF failure handles minimal stubs without .text()/.body and cancels real page bodies', async () => {
+  // Minimal stub (no .text(), no .body) — matches legacy test stubs.
+  const minimalFetch = async () => ({ ok: false, status: 500, json: async () => ({ code: 500 }) });
+  assert.equal(await goedgeLogin(CFG, minimalFetch), null);
+
+  // Real-like page response: body.cancel() is invoked, pageRes.text() is never read.
+  let cancelCalled = false;
+  let textCalled = false;
+  const cancelFetch = async (url) => {
+    if (url === `${BASE}/csrf/token`) return { ok: false, status: 500, json: async () => ({ code: 500 }) };
+    return {
+      ok: true,
+      status: 200,
+      body: { cancel: async () => { cancelCalled = true; } },
+      text: async () => { textCalled = true; return LOGIN_PAGE; },
+    };
+  };
+  assert.equal(await goedgeLogin(CFG, cancelFetch), null);
+  assert.equal(cancelCalled, true);
+  assert.equal(textCalled, false);
+
+  // CSRF throws while page fulfills: page body is still canceled and no rejection escapes.
+  let cancelOnReject = false;
+  const rejectCsrfFetch = async (url) => {
+    if (url === `${BASE}/csrf/token`) throw Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+    return {
+      ok: true,
+      status: 200,
+      body: { cancel: async () => { cancelOnReject = true; } },
+      text: async () => LOGIN_PAGE,
+    };
+  };
+  assert.equal(await goedgeLogin(CFG, rejectCsrfFetch), null);
+  assert.equal(cancelOnReject, true);
+});
+
+test('syncGoedge: exports v4 and v6 concurrently while keeping imports strictly sequential', { timeout: 5000 }, async () => {
+  const exportsInFlight = new Set();
+  let releaseExports;
+  const bothExportsStarted = new Promise((resolve) => { releaseExports = resolve; });
+  let activeImports = 0;
+  let maxConcurrentImports = 0;
+  const importOrder = [];
+  let csrfN = 0;
+
+  const fetchImpl = async (url, opts) => {
+    if (url === `${BASE}/csrf/token`) {
+      if (opts?.headers?.Cookie) importOrder.push('csrf');
+      return jsonOk({ code: 200, data: { token: `CT${csrfN++}` } });
+    }
+    if (url === `${BASE}/`) {
+      if (opts?.method === 'POST') return loginOk('mysid=seq; Path=/');
+      return htmlOk(LOGIN_PAGE);
+    }
+    if (url.includes('exportData?listId=')) {
+      const id = new URL(url).searchParams.get('listId');
+      exportsInFlight.add(id);
+      if (exportsInFlight.size === 2) releaseExports();
+      await bothExportsStarted;
+      return { ok: true, status: 200, text: async () => '' };
+    }
+    if (url === `${BASE}/servers/iplists/import`) {
+      const listId = opts.body.get('listId');
+      activeImports += 1;
+      maxConcurrentImports = Math.max(maxConcurrentImports, activeImports);
+      importOrder.push(`start:${listId}`);
+      await Promise.resolve();
+      importOrder.push(`end:${listId}`);
+      activeImports -= 1;
+      return jsonOk({ code: 200, data: { count: 1, countIgnore: 0 } });
+    }
+    throw new Error('unexpected: ' + url);
+  };
+
+  const result = await syncGoedge(CFG, new Set(['1.2.3.4', '2001:db8::1']), fetchImpl, NOW);
+  assert.equal(result.ok, true);
+  assert.equal(result.added, 2);
+  assert.equal(exportsInFlight.size, 2);
+  assert.equal(maxConcurrentImports, 1);
+  assert.deepEqual(importOrder, ['csrf', 'start:4', 'end:4', 'csrf', 'start:5', 'end:5']);
+});
+
+test('prefetchGoedge + syncGoedge: reuses prefetched session/exports and respects null login failure', async () => {
+  const seenUrls = [];
+  const { fetchImpl: baseFetch, imports } = mockGoedgeServer({
+    v4Export: () => '1.1.1.1,0,ipv4,critical,\n',
+    v6Export: () => '',
+    importResults: () => ({ ok: true }),
+  });
+  const countingFetch = async (url, opts) => {
+    seenUrls.push(`${opts?.method ?? 'GET'} ${url}`);
+    return baseFetch(url, opts);
+  };
+
+  const prefetched = await prefetchGoedge(CFG, countingFetch, NOW);
+  assert.ok(prefetched !== null);
+  const prefetchCalls = seenUrls.length;
+  seenUrls.length = 0;
+
+  const result = await syncGoedge(CFG, new Set(['1.1.1.1', '2.2.2.2']), countingFetch, NOW, prefetched);
+  assert.equal(result.ok, true);
+  assert.equal(result.added, 1);
+  assert.equal(result.existing, 1);
+  assert.equal(imports.length, 1);
+  assert.ok(prefetchCalls > 0);
+  // syncGoedge must not re-login or re-export when prefetched state is supplied.
+  assert.ok(!seenUrls.some((u) => u.includes('exportData') || u.endsWith(`${BASE}/`)));
+
+  // Passing null prefetched short-circuits without any HTTP call.
+  const failResult = await syncGoedge(CFG, new Set(['1.1.1.1']), async () => {
+    throw new Error('should not fetch');
+  }, NOW, null);
+  assert.deepEqual(failResult, { ok: false, added: 0, existing: 0, error: 'login failed' });
 });

@@ -691,3 +691,151 @@ test('addItemsToCf: a success reply without an operation_id fails the batch', as
   assert.deepEqual(order, ['post']); // nothing after the unconfirmable write: no poll, no second batch
   assert.ok(logs.some((l) => l.includes('without an operation_id')));
 });
+
+const FULL_CFG = {
+  ...MAIN_CFG,
+  cdnfly: { baseUrl: 'http://cdn.example', apiKey: 'k', apiSecret: 's', wafConfigId: 'w' },
+  goedge: { baseUrl: 'http://edge.example', username: 'u', password: 'p', v4ListId: '4', v6ListId: '5' },
+};
+
+test('main: overlaps GoEdge prefetch with addItemsToCf after fetchCfItems succeeds, keeps cdnfly GET after CF write', { timeout: 5000 }, async () => {
+  let cfReadDone = false;
+  let cfWriteDone = false;
+  let releaseCfPost;
+  const goedgePrefetchStarted = new Promise((resolve) => { releaseCfPost = resolve; });
+  let goedgeLoginPosts = 0;
+  let goedgeExports = 0;
+  const goedgeImports = [];
+
+  const fetchImpl = async (url, opts = {}) => {
+    if (url.endsWith('/v4.txt')) return textResponse('1.1.1.1\n2.2.2.2\n');
+    if (url.endsWith('/v6.txt')) return textResponse('2001:db8::1\n');
+    if (url.includes('api.cloudflare.com')) {
+      if (url.includes('/bulk_operations/')) {
+        cfWriteDone = true;
+        return OP_COMPLETED();
+      }
+      if (opts.method === 'POST') {
+        // Must overlap with GoEdge prefetch before resolving.
+        await goedgePrefetchStarted;
+        return fakeResponse({ success: true, result: { operation_id: 'op' } });
+      }
+      cfReadDone = true;
+      return fakeResponse({ success: true, result: [{ ip: '1.1.1.1' }], result_info: {} });
+    }
+    if (url.startsWith('http://cdn.example')) {
+      assert.equal(cfWriteDone, true, 'cdnfly GET must wait until Cloudflare write finishes');
+      if (opts.method === 'PUT') return fakeResponse({ code: 0 });
+      return fakeResponse({ code: 0, data: { value: JSON.stringify({ custom_black: '1.1.1.1' }) } });
+    }
+    if (url.startsWith('http://edge.example')) {
+      assert.equal(cfReadDone, true, 'GoEdge must not be touched before fetchCfItems succeeds');
+      if (url.endsWith('/csrf/token')) {
+        releaseCfPost();
+        return fakeResponse({ code: 200, data: { token: 'CT' } });
+      }
+      if (url === 'http://edge.example/' && opts.method === 'POST') {
+        goedgeLoginPosts += 1;
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (n) => (n.toLowerCase() === 'set-cookie' ? 'sid=ok; Path=/' : null) },
+          json: async () => ({ code: 200 }),
+        };
+      }
+      if (url === 'http://edge.example/') {
+        return textResponse('<script>window.X_VIEW_DATA = {"token":"PT"};</script>');
+      }
+      if (url.includes('exportData')) {
+        goedgeExports += 1;
+        return textResponse('');
+      }
+      if (url.endsWith('/servers/iplists/import')) {
+        const lines = (await opts.body.get('file').text()).trim().split('\n').map((l) => l.split(',')[0]);
+        goedgeImports.push({ listId: opts.body.get('listId'), lines });
+        return fakeResponse({ code: 200, data: { count: lines.length, countIgnore: 0 } });
+      }
+    }
+    throw new Error('unexpected: ' + url);
+  };
+
+  const { code } = await quiet(() => main(FULL_CFG, fetchImpl));
+  assert.equal(code, 0);
+  assert.equal(goedgeLoginPosts, 1);
+  assert.equal(goedgeExports, 2); // v4 + v6 once during prefetch, never repeated in mirrorCdns
+  assert.deepEqual(goedgeImports, [
+    { listId: '4', lines: ['1.1.1.1', '2.2.2.2'] },
+    { listId: '5', lines: ['2001:db8::1'] },
+  ]);
+});
+
+test('main: never touches cdnfly or GoEdge when feeds are empty or fetchCfItems fails', async () => {
+  const touchedCdns = [];
+  const guardCdn = (url) => {
+    if (url.startsWith('http://cdn.example') || url.startsWith('http://edge.example')) touchedCdns.push(url);
+  };
+
+  // Empty feeds -> abort before CF and CDNs.
+  const emptyRes = await quiet(() => main(FULL_CFG, async (url) => {
+    guardCdn(url);
+    if (url.includes('api.cloudflare.com')) throw new Error('CF should not be called');
+    return textResponse('');
+  }));
+  assert.equal(emptyRes.code, 1);
+  assert.deepEqual(touchedCdns, []);
+
+  // Failed CF read -> abort before CDNs.
+  const cfFailRes = await quiet(() => main(FULL_CFG, async (url) => {
+    guardCdn(url);
+    if (url.endsWith('/v4.txt')) return textResponse('1.1.1.1\n');
+    if (url.endsWith('/v6.txt')) return textResponse('2001:db8::1\n');
+    return { ok: false, status: 500, json: async () => ({ success: false, errors: [] }) };
+  }));
+  assert.equal(cfFailRes.code, 1);
+  assert.deepEqual(touchedCdns, []);
+});
+
+test('main: when addItemsToCf fails, mirrors still sync pre-existing CF items using prefetched GoEdge', async () => {
+  let goedgeLoginPosts = 0;
+  let goedgeExports = 0;
+  const goedgeImportedIps = [];
+
+  const fetchImpl = async (url, opts = {}) => {
+    if (url.endsWith('/v4.txt')) return textResponse('1.1.1.1\n2.2.2.2\n');
+    if (url.endsWith('/v6.txt')) return textResponse('2001:db8::1\n');
+    if (url.includes('api.cloudflare.com')) {
+      if (opts.method === 'POST') return { ok: false, status: 400, json: async () => ({ success: false, errors: [] }) };
+      return fakeResponse({ success: true, result: [{ ip: '1.1.1.1' }], result_info: {} });
+    }
+    if (url.startsWith('http://edge.example')) {
+      if (url.endsWith('/csrf/token')) return fakeResponse({ code: 200, data: { token: 'CT' } });
+      if (url === 'http://edge.example/' && opts.method === 'POST') {
+        goedgeLoginPosts += 1;
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (n) => (n.toLowerCase() === 'set-cookie' ? 'sid=ok; Path=/' : null) },
+          json: async () => ({ code: 200 }),
+        };
+      }
+      if (url === 'http://edge.example/') return textResponse('<script>window.X_VIEW_DATA = {"token":"PT"};</script>');
+      if (url.includes('exportData')) {
+        goedgeExports += 1;
+        return textResponse('');
+      }
+      if (url.endsWith('/servers/iplists/import')) {
+        const lines = (await opts.body.get('file').text()).trim().split('\n').map((l) => l.split(',')[0]);
+        goedgeImportedIps.push(...lines);
+        return fakeResponse({ code: 200, data: { count: lines.length, countIgnore: 0 } });
+      }
+    }
+    throw new Error('unexpected: ' + url);
+  };
+
+  const { code } = await quiet(() => main({ ...FULL_CFG, cdnfly: null }, fetchImpl));
+  assert.equal(code, 1);
+  assert.equal(goedgeLoginPosts, 1);
+  assert.equal(goedgeExports, 2);
+  // Only pre-existing CF item 1.1.1.1 is mirrored; failed delta 2.2.2.2 / 2001:db8::1 are not.
+  assert.deepEqual(goedgeImportedIps, ['1.1.1.1']);
+});

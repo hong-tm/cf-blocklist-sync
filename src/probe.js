@@ -6,7 +6,7 @@
 import { fetchFeed, mergeFeeds } from './feed.js';
 import { fetchCfItems, MAX_ITEMS } from './cloudflare.js';
 import { fetchCdnflyWafConfig, cdnflyBlackSet } from './cdn_cdnfly.js';
-import { goedgeLogin, goedgeExportList } from './cdn_goedge.js';
+import { prefetchGoedge } from './cdn_goedge.js';
 import { dropPrivateEntries, mirrorSetOf } from './main.js';
 
 /** @typedef {import('./config.js').Config} Config */
@@ -34,12 +34,19 @@ import { dropPrivateEntries, mirrorSetOf } from './main.js';
  * @returns {Promise<ProbeReport>}
  */
 export async function probe(cfg, fetchImpl, nowMs = Date.now()) {
-  const results = await Promise.all(cfg.feedUrls.map((url) => fetchFeed(url, fetchImpl)));
+  // All four read groups are independent and read-only (plus the allowlisted
+  // GoEdge login POST), so overlap them to avoid stacking RTTs serially.
+  const [results, current, cdnflyValue, goedgePrefetch] = await Promise.all([
+    Promise.all(cfg.feedUrls.map((url) => fetchFeed(url, fetchImpl))),
+    fetchCfItems(cfg, fetchImpl),
+    cfg.cdnfly ? fetchCdnflyWafConfig(cfg.cdnfly, fetchImpl) : null,
+    cfg.goedge ? prefetchGoedge(cfg.goedge, fetchImpl, nowMs) : null,
+  ]);
+
   const feeds = cfg.feedUrls.map((url, i) => ({ host: new URL(url).hostname, ok: results[i].ok, entries: results[i].entries.size }));
   const merged = mergeFeeds(...results);
   const privateDropped = dropPrivateEntries(merged);
 
-  const current = await fetchCfItems(cfg, fetchImpl);
   /** @type {ProbeReport['cloudflare']} */
   let cloudflare = null;
   // main() aborts on an empty feed set before Cloudflare, and on a failed
@@ -84,11 +91,10 @@ export async function probe(cfg, fetchImpl, nowMs = Date.now()) {
   /** @type {ProbeReport['cdnfly']} */
   let cdnfly = 'disabled';
   if (cfg.cdnfly) {
-    const value = await fetchCdnflyWafConfig(cfg.cdnfly, fetchImpl);
-    if (value === null) {
+    if (cdnflyValue === null) {
       cdnfly = null;
     } else {
-      const existing = cdnflyBlackSet(value.custom_black);
+      const existing = cdnflyBlackSet(cdnflyValue.custom_black);
       cdnfly = { existing: existing.size, toAdd: plan(existing) };
     }
   }
@@ -96,19 +102,16 @@ export async function probe(cfg, fetchImpl, nowMs = Date.now()) {
   /** @type {ProbeReport['goedge']} */
   let goedge = 'disabled';
   if (cfg.goedge) {
-    const g = cfg.goedge;
-    const session = await goedgeLogin(g, fetchImpl);
-    if (session === null) {
+    if (goedgePrefetch === null) {
       goedge = null;
     } else {
+      const g = cfg.goedge;
+      const [v4, v6] = goedgePrefetch.lists;
       // Same v4/v6 routing as syncGoedge: normalized IPv6 entries contain ':'.
-      /** @type {Array<[string, (e: string) => boolean]>} */
-      const targets = [[g.v4ListId, (e) => !e.includes(':')], [g.v6ListId, (e) => e.includes(':')]];
-      goedge = [];
-      for (const [listId, family] of targets) {
-        const cur = await goedgeExportList(g, session, listId, fetchImpl, nowMs);
-        goedge.push(cur === null ? null : { listId, existing: cur.size, toAdd: plan(cur, family) });
-      }
+      goedge = [
+        v4 === null ? null : { listId: g.v4ListId, existing: v4.size, toAdd: plan(v4, (e) => !e.includes(':')) },
+        v6 === null ? null : { listId: g.v6ListId, existing: v6.size, toAdd: plan(v6, (e) => e.includes(':')) },
+      ];
     }
   }
 

@@ -10,9 +10,10 @@ import { parseEntry, isPrivateOrLocal } from './ip.js';
 import { computeToAdd } from './diff.js';
 import { fetchCfItems, addItemsToCf, MAX_ITEMS } from './cloudflare.js';
 import { syncCdnfly } from './cdn_cdnfly.js';
-import { syncGoedge } from './cdn_goedge.js';
+import { syncGoedge, prefetchGoedge } from './cdn_goedge.js';
 
 /** @typedef {import('./config.js').Config} Config */
+/** @typedef {import('./cdn_goedge.js').GoedgePrefetch} GoedgePrefetch */
 
 /**
  * Remove private/local entries from a merged feed set in place.
@@ -47,22 +48,17 @@ export function mirrorSetOf(refSet) {
 }
 
 /**
- * Cloudflare step: read the list, add the feed delta (add-only).
+ * Push a computed feed delta to Cloudflare and widen `current.set` on success.
  * @param {Config} cfg
- * @param {Set<string>} feedSet - merged feed entries
+ * @param {Set<string>} feedSet
+ * @param {{total: number, set: Set<string>}} current
+ * @param {string[]} toAdd
  * @param {typeof fetch} fetchImpl
- * @returns {Promise<{ok: boolean, refSet: Set<string>} | null>} null when the list read fails
+ * @returns {Promise<{ok: boolean, refSet: Set<string>}>}
  */
-export async function syncCloudflare(cfg, feedSet, fetchImpl = fetch) {
-  const current = await fetchCfItems(cfg, fetchImpl);
-  if (current === null) {
-    console.error('[ABORT] could not read current Cloudflare list; lists left untouched');
-    return null;
-  }
-
+async function pushCloudflareDelta(cfg, feedSet, current, toAdd, fetchImpl) {
   let ok = true;
   const refSet = current.set; // the Cloudflare list, as it stands after this run
-  const toAdd = computeToAdd(feedSet, refSet);
   if (toAdd.length === 0) {
     console.log(`[SUCCESS] Cloudflare list already up to date (feed: ${feedSet.size} entries, list: ${current.total} items, nothing to add)`);
   } else {
@@ -81,13 +77,29 @@ export async function syncCloudflare(cfg, feedSet, fetchImpl = fetch) {
 }
 
 /**
- * CDN mirror step: push refSet to cdnfly and GoEdge when enabled.
+ * Cloudflare step: read the list, add the feed delta (add-only).
+ * @param {Config} cfg
+ * @param {Set<string>} feedSet - merged feed entries
+ * @param {typeof fetch} fetchImpl
+ * @returns {Promise<{ok: boolean, refSet: Set<string>} | null>} null when the list read fails
+ */
+export async function syncCloudflare(cfg, feedSet, fetchImpl = fetch) {
+  const current = await fetchCfItems(cfg, fetchImpl);
+  if (current === null) {
+    console.error('[ABORT] could not read current Cloudflare list; lists left untouched');
+    return null;
+  }
+  return pushCloudflareDelta(cfg, feedSet, current, computeToAdd(feedSet, current.set), fetchImpl);
+}
+
+/**
  * @param {Config} cfg
  * @param {Set<string>} refSet
  * @param {typeof fetch} fetchImpl
+ * @param {GoedgePrefetch | null} [goedgePrefetch]
  * @returns {Promise<boolean>}
  */
-export async function syncCdnMirrors(cfg, refSet, fetchImpl = fetch) {
+async function mirrorCdns(cfg, refSet, fetchImpl, goedgePrefetch) {
   const mirrorSet = mirrorSetOf(refSet);
   const skipped = refSet.size - mirrorSet.size;
   if (skipped > 0) console.warn(`[WARN] ${skipped} Cloudflare items are not valid blocklist entries; not mirrored to the CDNs`);
@@ -96,9 +108,20 @@ export async function syncCdnMirrors(cfg, refSet, fetchImpl = fetch) {
   // The panels are independent, so one slow panel does not delay the other.
   const results = await Promise.all([
     cfg.cdnfly && syncCdnfly(cfg.cdnfly, mirrorSet, fetchImpl),
-    cfg.goedge && syncGoedge(cfg.goedge, mirrorSet, fetchImpl),
+    cfg.goedge && syncGoedge(cfg.goedge, mirrorSet, fetchImpl, Date.now(), goedgePrefetch),
   ]);
   return results.every((r) => !r || r.ok);
+}
+
+/**
+ * CDN mirror step: push refSet to cdnfly and GoEdge when enabled.
+ * @param {Config} cfg
+ * @param {Set<string>} refSet
+ * @param {typeof fetch} fetchImpl
+ * @returns {Promise<boolean>}
+ */
+export async function syncCdnMirrors(cfg, refSet, fetchImpl = fetch) {
+  return mirrorCdns(cfg, refSet, fetchImpl);
 }
 
 /**
@@ -124,9 +147,21 @@ export async function main(cfg = loadConfig(), fetchImpl = fetch) {
     console.warn(`[WARN] ${failedFeeds} of ${results.length} feeds failed; syncing the ${merged.size} entries that were fetched`);
   }
 
-  const cf = await syncCloudflare(cfg, merged, fetchImpl);
-  if (cf === null) return 1;
-  const cdnOk = await syncCdnMirrors(cfg, cf.refSet, fetchImpl);
+  const current = await fetchCfItems(cfg, fetchImpl);
+  if (current === null) {
+    console.error('[ABORT] could not read current Cloudflare list; lists left untouched');
+    return 1;
+  }
+  const toAdd = computeToAdd(merged, current.set);
+  // Overlap read-only GoEdge prefetch (login + v4/v6 export) with Cloudflare
+  // bulk writes when there are items to add; cdnfly stays in mirrorCdns so its
+  // full-value PUT read-modify-write window stays minimal.
+  const [cf, goedgePrefetch] = await Promise.all([
+    pushCloudflareDelta(cfg, merged, current, toAdd, fetchImpl),
+    toAdd.length > 0 && cfg.goedge ? prefetchGoedge(cfg.goedge, fetchImpl) : undefined,
+  ]);
+
+  const cdnOk = await mirrorCdns(cfg, cf.refSet, fetchImpl, goedgePrefetch);
   if (cf.ok && cdnOk && failedFeeds === 0) {
     const targets = ['Cloudflare list', cfg.cdnfly && 'cdnfly', cfg.goedge && 'goedge'].filter(Boolean);
     console.log(`[DONE] sync done: ${targets.join(' + ')} in sync`);

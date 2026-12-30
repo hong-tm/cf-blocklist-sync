@@ -70,6 +70,20 @@ async function fetchCsrfToken(base, headers, fetchImpl) {
 }
 
 /**
+ * Fetch the login page shell (GET /, read timeout).
+ * @param {string} base - base URL with the trailing slash already stripped
+ * @param {{'User-Agent': string}} headers
+ * @param {typeof fetch} fetchImpl
+ * @returns {Promise<Response>}
+ */
+async function fetchLoginPage(base, headers, fetchImpl) {
+  return fetchImpl(`${base}/`, {
+    headers,
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+}
+
+/**
  * First name=value pair of the Set-Cookie header ('' when absent), plus the
  * index of '=' (-1 when missing); login validates eq >= 1.
  * @param {Headers} headers
@@ -86,6 +100,10 @@ function firstCookiePair(headers) {
  */
 
 /**
+ * @typedef {{session: GoedgeSession, lists: [Set<string> | null, Set<string> | null]}} GoedgePrefetch
+ */
+
+/**
  * Log in to the panel. Captures the session cookie generically from the
  * login response (the cookie name differs between builds).
  * @param {GoedgeCfg} cfg
@@ -97,16 +115,26 @@ export async function goedgeLogin(cfg, fetchImpl = fetch) {
   const baseHeaders = { 'User-Agent': UA };
 
   try {
-    const { res: csrfRes, data: csrfData, token: csrfToken } = await fetchCsrfToken(base, baseHeaders, fetchImpl);
+    // Both GET /csrf/token and GET / are stateless and independent; overlap them.
+    const [csrfOutcome, pageOutcome] = await Promise.allSettled([
+      fetchCsrfToken(base, baseHeaders, fetchImpl),
+      fetchLoginPage(base, baseHeaders, fetchImpl),
+    ]);
+    if (csrfOutcome.status === 'rejected') {
+      if (pageOutcome.status === 'fulfilled') pageOutcome.value?.body?.cancel?.().catch?.(() => {});
+      throw csrfOutcome.reason;
+    }
+    const { res: csrfRes, data: csrfData, token: csrfToken } = csrfOutcome.value;
     if (!csrfRes.ok || !csrfToken) {
+      if (pageOutcome.status === 'fulfilled') pageOutcome.value?.body?.cancel?.().catch?.(() => {});
       console.error(`[ERROR] goedge /csrf/token HTTP ${csrfRes.status}: ${JSON.stringify(csrfData)}`);
       return null;
     }
+    if (pageOutcome.status === 'rejected') {
+      throw pageOutcome.reason;
+    }
 
-    const pageRes = await fetchImpl(`${base}/`, {
-      headers: baseHeaders,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
+    const pageRes = pageOutcome.value;
     const pageData = parseXViewData(await pageRes.text());
     const pageToken = pageData && pageData.token;
     if (!pageRes.ok || !pageToken) {
@@ -353,19 +381,39 @@ async function importIntoList(cfg, session, listId, toAdd, expiredAt, fetchImpl 
 }
 
 /**
+ * Read-only GoEdge prefetch: log in and export both v4 and v6 lists concurrently.
+ * Returns null if login fails; individual list slots are null if that export fails.
+ * @param {GoedgeCfg} cfg
+ * @param {typeof fetch} [fetchImpl]
+ * @param {number} [nowMs] - clock injection for deterministic tests
+ * @returns {Promise<GoedgePrefetch | null>}
+ */
+export async function prefetchGoedge(cfg, fetchImpl = fetch, nowMs = Date.now()) {
+  const session = await goedgeLogin(cfg, fetchImpl);
+  if (session === null) return null;
+  const [v4, v6] = await Promise.all([
+    goedgeExportList(cfg, session, cfg.v4ListId, fetchImpl, nowMs),
+    goedgeExportList(cfg, session, cfg.v6ListId, fetchImpl, nowMs),
+  ]);
+  return { session, lists: [v4, v6] };
+}
+
+/**
  * Sync the two goedge blacklists against a reference set (the Cloudflare
  * list). IPv4 entries go to the v4 list, IPv6 to the v6 list. Add-only.
  * @param {GoedgeCfg} cfg
  * @param {Set<string>} cfSet - normalized entries the CDN should also have
- * @param {typeof fetch} fetchImpl
+ * @param {typeof fetch} [fetchImpl]
  * @param {number} [nowMs] - clock injection for deterministic tests
+ * @param {GoedgePrefetch | null} [prefetched] - optional prefetched login+exports (null means login already failed)
  * @returns {Promise<GoedgeResult>}
  */
-export async function syncGoedge(cfg, cfSet, fetchImpl = fetch, nowMs = Date.now()) {
+export async function syncGoedge(cfg, cfSet, fetchImpl = fetch, nowMs = Date.now(), prefetched = undefined) {
   const expiredAt = oneYearExpiry(nowMs);
-  const session = await goedgeLogin(cfg, fetchImpl);
-  if (session === null) return { ok: false, added: 0, existing: 0, error: 'login failed' };
+  const state = prefetched === undefined ? await prefetchGoedge(cfg, fetchImpl, nowMs) : prefetched;
+  if (state === null) return { ok: false, added: 0, existing: 0, error: 'login failed' };
 
+  const { session, lists } = state;
   let ok = true;
   let added = 0;
   let existing = 0;
@@ -379,14 +427,15 @@ export async function syncGoedge(cfg, cfSet, fetchImpl = fetch, nowMs = Date.now
     else v4Wanted.push(e);
   }
 
-  /** @type {[string, string[]][]} */
+  /** @type {[string, string[], Set<string> | null][]} */
   const targets = [
-    [cfg.v4ListId, v4Wanted],
-    [cfg.v6ListId, v6Wanted],
+    [cfg.v4ListId, v4Wanted, lists[0]],
+    [cfg.v6ListId, v6Wanted, lists[1]],
   ];
 
-  for (const [listId, wanted] of targets) {
-    const cur = await goedgeExportList(cfg, session, listId, fetchImpl, nowMs);
+  // Imports stay strictly sequential (v4 then v6) so single-use CSRF tokens and
+  // panel writes never contend.
+  for (const [listId, wanted, cur] of targets) {
     if (cur === null) {
       ok = false;
       continue;
